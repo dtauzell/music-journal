@@ -2,11 +2,10 @@ import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
 import { bodyLimit } from 'hono/body-limit'
-import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { z } from 'zod'
 
-type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number; google_subject: string | null }
-type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; DEV_AUTH?: string }
+type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number }
+type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; DEV_AUTH?: string }
 type Vars = { user: Account; tokenId?: string }
 const app = new Hono<{ Bindings: Env; Variables: Vars }>()
 const now = () => new Date().toISOString()
@@ -19,8 +18,22 @@ function devAllowed(env: Env, url: string) {
 }
 const secure = (env: Env) => new URL(env.APP_ORIGIN).protocol === 'https:'
 const sessionCookie = (env: Env) => secure(env) ? '__Host-mj_session' : 'mj_session'
-const stateCookie = (env: Env) => secure(env) ? '__Host-mj_oauth' : 'mj_oauth'
-const jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'))
+const passwordIterations = 100_000
+const toBase64Url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','')
+const fromBase64Url = (s: string) => Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')+'='.repeat((4-s.length%4)%4)), c=>c.charCodeAt(0))
+async function derivePassword(password: string, salt: Uint8Array, pepper: string) {
+  const pepperKey = await crypto.subtle.importKey('raw',new TextEncoder().encode(pepper),{name:'HMAC',hash:'SHA-256'},false,['sign'])
+  const peppered = new Uint8Array(await crypto.subtle.sign('HMAC',pepperKey,new TextEncoder().encode(password)))
+  const key = await crypto.subtle.importKey('raw',peppered,'PBKDF2',false,['deriveBits'])
+  peppered.fill(0)
+  return new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt,iterations:passwordIterations},key,256))
+}
+function equalBytes(a: Uint8Array,b: Uint8Array) { let diff=a.length^b.length; for(let i=0;i<Math.max(a.length,b.length);i++) diff|=(a[i]||0)^(b[i]||0); return diff===0 }
+async function verifyPassword(password: string, stored: string, pepper: string) {
+  let salt=new Uint8Array(16),expected=new Uint8Array(32),valid=false
+  try { const [scheme,count,saltText,digestText,...rest]=stored.split('$'); if(scheme==='pbkdf2-sha256' && count===String(passwordIterations) && saltText && digestText && !rest.length) { const parsedSalt=fromBase64Url(saltText),parsedDigest=fromBase64Url(digestText); if(parsedSalt.length===16 && parsedDigest.length===32) {salt=parsedSalt;expected=parsedDigest;valid=true} } } catch { /* Malformed/legacy hashes still pay the normal derivation cost. */ }
+  const actual=await derivePassword(password,salt,pepper),matches=equalBytes(actual,expected); actual.fill(0); expected.fill(0); return valid && matches
+}
 
 app.use('*', async (c, next) => {
   await next()
@@ -60,61 +73,34 @@ app.onError((error, c) => {
   return c.json({ error: 'Something went wrong. Please try again.' }, 500)
 })
 
-app.get('/api/config', c => c.json({ devAuth: devAllowed(c.env, c.req.url), googleConfigured: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET) }))
-app.get('/auth/google', async c => {
-  if (!c.env.GOOGLE_CLIENT_ID || !c.env.GOOGLE_CLIENT_SECRET) fail(503, 'Google sign-in has not been configured. See README.md.')
+app.get('/api/config', c => c.json({ devAuth: devAllowed(c.env, c.req.url), passwordAuthConfigured: Boolean(c.env.AUTH_PEPPER && c.env.AUTH_PEPPER.length >= 32) }))
+app.post('/auth/login', async c => {
+  const data=z.object({email:z.email().trim().max(254).transform(v=>v.toLowerCase()),password:z.string().min(1).max(1024)}).parse(await c.req.json())
+  const pepper=c.env.AUTH_PEPPER
+  if (!pepper || pepper.length < 32) fail(503,'Password sign-in is not configured. See README.md.')
   const window = Math.floor(Date.now() / 60000)
   const bucket = await hash(c.req.header('CF-Connecting-IP') || 'local')
   const attempts = await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM oauth_attempts WHERE expires_at < ?').bind(Date.now()),
-    c.env.DB.prepare('INSERT INTO oauth_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(`${bucket}:${window}`, Date.now()+120000),
-    c.env.DB.prepare('INSERT INTO oauth_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(`global:${window}`, Date.now()+120000)
+    c.env.DB.prepare('DELETE FROM login_attempts WHERE expires_at < ?').bind(Date.now()),
+    c.env.DB.prepare('INSERT INTO login_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(`${bucket}:${window}`, Date.now()+120000),
+    c.env.DB.prepare('INSERT INTO login_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(`global:${window}`, Date.now()+120000)
   ])
   if (Number((attempts[1].results[0] as {attempts:number}).attempts) > 10 || Number((attempts[2].results[0] as {attempts:number}).attempts) > 300) {
     c.header('Retry-After', '60')
     return c.json({error:'Too many sign-in attempts. Try again in a minute.'},429)
   }
-  const state = random(), verifier = random(), nonce = random()
-  const challengeBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))
-  const challenge = btoa(String.fromCharCode(...challengeBytes)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','')
-  await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM oauth_states WHERE expires_at < ?').bind(Date.now()),
-    c.env.DB.prepare('INSERT INTO oauth_states VALUES (?,?,?,?)').bind(await hash(state), verifier, nonce, Date.now() + 600_000)
+  const account=await c.env.DB.prepare('SELECT * FROM authorized_accounts WHERE email=? COLLATE NOCASE').bind(data.email).first<Account & {password_hash:string}>()
+  const stored=account?.password_hash || ''
+  if (!await verifyPassword(data.password,stored,pepper) || !account?.enabled) fail(401,'Email or password is incorrect.')
+  const token=random(), expires=Date.now()+7*86400000, passwordHash=account.password_hash
+  const issued=await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(Date.now()),
+    c.env.DB.prepare('UPDATE authorized_accounts SET last_login_at=? WHERE id=? AND enabled=1 AND password_hash=?').bind(now(),account.id,passwordHash),
+    c.env.DB.prepare('INSERT INTO sessions SELECT ?,id,? FROM authorized_accounts WHERE id=? AND enabled=1 AND password_hash=? RETURNING user_id').bind(await hash(token),expires,account.id,passwordHash)
   ])
-  setCookie(c, stateCookie(c.env), state, { httpOnly: true, secure: secure(c.env), sameSite: 'Lax', path: '/', maxAge: 600 })
-  const url = new URL('https://accounts.google.com/o/oauth2/v2/auth')
-  url.search = new URLSearchParams({ client_id: c.env.GOOGLE_CLIENT_ID!, redirect_uri: `${c.env.APP_ORIGIN}/auth/callback`, response_type: 'code', scope: 'openid email profile', state, nonce, code_challenge: challenge, code_challenge_method: 'S256', prompt: 'select_account' }).toString()
-  return c.redirect(url.toString())
-})
-app.get('/auth/callback', async c => {
-  const state = c.req.query('state'), cookie = getCookie(c, stateCookie(c.env))
-  deleteCookie(c, stateCookie(c.env), { path: '/', secure: secure(c.env) })
-  if (!state || state !== cookie) return c.redirect('/?auth_error=Invalid%20sign-in%20state.%20Please%20try%20again.')
-  const stored = await c.env.DB.prepare('DELETE FROM oauth_states WHERE state_hash = ? AND expires_at > ? RETURNING verifier, nonce').bind(await hash(state), Date.now()).first<{ verifier: string; nonce: string }>()
-  if (!stored || !c.req.query('code')) return c.redirect('/?auth_error=Sign-in%20expired%20or%20cancelled.')
-  try {
-    const response = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', body: new URLSearchParams({ code: c.req.query('code')!, client_id: c.env.GOOGLE_CLIENT_ID!, client_secret: c.env.GOOGLE_CLIENT_SECRET!, redirect_uri: `${c.env.APP_ORIGIN}/auth/callback`, grant_type: 'authorization_code', code_verifier: stored.verifier }) })
-    if (!response.ok) throw new Error('Token exchange failed')
-    const data = await response.json() as { id_token: string }
-    const { payload } = await jwtVerify(data.id_token, jwks, { issuer: ['https://accounts.google.com','accounts.google.com'], audience: c.env.GOOGLE_CLIENT_ID, algorithms: ['RS256'] })
-    if (payload.nonce !== stored.nonce || payload.email_verified !== true || typeof payload.email !== 'string' || !payload.sub) throw new Error('Invalid identity')
-    // A bound subject always takes precedence; email is used only for first login.
-    const account = await c.env.DB.prepare('SELECT * FROM authorized_accounts WHERE google_subject = ? OR (google_subject IS NULL AND email = ?) ORDER BY google_subject IS NULL LIMIT 1').bind(payload.sub, payload.email.toLowerCase()).first<Account>()
-    if (!account?.enabled) return c.redirect('/?auth_error=This%20Google%20account%20is%20not%20authorized.')
-    if (!account.google_subject && !payload.email.toLowerCase().endsWith('@gmail.com') && typeof payload.hd !== 'string') {
-      return c.redirect('/?auth_error=This%20account%20requires%20administrator%20identity%20verification%20before%20first%20sign-in.')
-    }
-    const bound = await c.env.DB.prepare('UPDATE authorized_accounts SET google_subject=?, last_login_at=? WHERE id=? AND enabled=1 AND (google_subject IS NULL OR google_subject=?) RETURNING id').bind(payload.sub, now(), account.id, payload.sub).first()
-    if (!bound) return c.redirect('/?auth_error=This%20Google%20account%20is%20not%20authorized.')
-    const token = random()
-    const issued = await c.env.DB.batch([
-      c.env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(Date.now()),
-      c.env.DB.prepare('INSERT INTO sessions SELECT ?,id,? FROM authorized_accounts WHERE id=? AND enabled=1 RETURNING user_id').bind(await hash(token), Date.now() + 7 * 86400000, account.id)
-    ])
-    if (!issued[1].results.length) return c.redirect('/?auth_error=Account%20is%20disabled')
-    setCookie(c, sessionCookie(c.env), token, { httpOnly: true, secure: secure(c.env), sameSite: 'Lax', path: '/', maxAge: 7 * 86400 })
-    return c.redirect('/')
-  } catch { return c.redirect('/?auth_error=Google%20sign-in%20failed.%20Please%20try%20again.') }
+  if(!issued[2].results.length) fail(401,'Email or password is incorrect.')
+  setCookie(c,sessionCookie(c.env),token,{httpOnly:true,secure:secure(c.env),sameSite:'Lax',path:'/',maxAge:7*86400})
+  return c.json({ok:true})
 })
 app.post('/auth/dev', async c => {
   if (!devAllowed(c.env, c.req.url)) fail(404, 'Not found')
@@ -276,7 +262,7 @@ app.delete('/api/tokens/:id', async c => {
   return c.json({ok:true})
 })
 app.use('/api/admin/*', async (c,next) => { if(c.get('user').role !== 'admin') fail(403,'Administrator access required'); await next() })
-app.get('/api/admin/accounts', async c => c.json({ accounts:(await c.env.DB.prepare('SELECT id,email,role,enabled,created_at,last_login_at FROM authorized_accounts ORDER BY created_at').all()).results }))
+app.get('/api/admin/accounts', async c => c.json({ accounts:(await c.env.DB.prepare("SELECT id,email,role,enabled,created_at,last_login_at,password_hash!='' AS has_password FROM authorized_accounts ORDER BY created_at").all()).results }))
 app.get('/api/admin/audit', async c => c.json({ events:(await c.env.DB.prepare('SELECT l.*, a.email AS actor_email, t.email AS target_email FROM audit_log l JOIN authorized_accounts a ON a.id=l.actor_id JOIN authorized_accounts t ON t.id=l.target_id ORDER BY l.created_at DESC LIMIT 100').all()).results }))
 app.post('/api/admin/accounts', async c => {
   const data = z.object({email:z.email().trim().max(254).transform(v=>v.toLowerCase()),role:z.enum(['admin','user']).default('user')}).parse(await c.req.json())

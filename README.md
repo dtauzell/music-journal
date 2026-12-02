@@ -2,7 +2,7 @@
 
 Music Journal is a private, self-hosted journal for albums and songs. Save a record, write a note about it, and return to it later. It is designed for personal listening history rather than public reviews or social sharing.
 
-Each account has its own library. Sign-in is by Google, and an administrator must authorize each account. Administrators can manage access but cannot read another account's entries through the app.
+Each account has its own library. People sign in with an email address and password; accounts are created or reset with a local command-line script. There is no public registration or email-based password recovery. Administrators can manage account access but cannot read another account's entries through the app.
 
 ## What you can do
 
@@ -23,9 +23,37 @@ Requires Node.js 22.12 or newer and npm.
 ./run-dev.sh
 ```
 
-Then open **http://127.0.0.1:5173** and choose **Open local journal**. The local setup creates an ignored `.dev.vars` file, applies database migrations, and starts the frontend and API. Your local entries are stored in Wrangler's local D1 database under `.wrangler/`. Use `127.0.0.1` consistently rather than switching to `localhost`.
+Then open **http://127.0.0.1:5173**. The local setup creates an ignored `.dev.vars` file with local-only sign-in and a random password pepper, applies database migrations, and starts the frontend and API. Your local entries are stored in Wrangler's local D1 database under `.wrangler/`. Use `127.0.0.1` consistently rather than switching to `localhost`.
 
-To stop the app, press **Ctrl+C** in the terminal. To run the underlying commands directly, use `npm ci` once and then `npm run dev`.
+Local development has an **Open local journal** shortcut. To create an account and try password sign-in locally, run this in another terminal:
+
+```sh
+node scripts/manage-user.mjs --local --role admin you@example.com
+```
+
+The script prompts for the password without echoing it. To stop the app, press **Ctrl+C** in the dev terminal. To run the underlying commands directly, use `npm ci` once and then `npm run dev`.
+
+## Manage accounts and passwords
+
+Use the account script for initial setup, creating an account directly, or resetting its password. The password is entered at a hidden prompt; it is never passed as a command-line argument or written to a generated SQL file.
+
+```sh
+# Create the first local administrator
+node scripts/manage-user.mjs --local --role admin you@example.com
+
+# Create a regular user or reset a password in the local database
+node scripts/manage-user.mjs --local friend@example.com
+
+# Create the first production administrator
+node scripts/manage-user.mjs --remote --role admin you@example.com
+
+# Reset a production password (the account's role is preserved)
+node scripts/manage-user.mjs --remote friend@example.com
+```
+
+The script requires the corresponding D1 migrations to have been applied. `--role admin` sets the role when creating a new account; an existing account's role is always preserved by the script. Resetting a password revokes that account's existing sessions and preserves its enabled state. Admins can also authorize email addresses in Settings; run the script separately to set the new account's password. There is no self-service registration, password change screen, or email recovery flow.
+
+Passwords are stored as salted PBKDF2-SHA-256 hashes with a separate `AUTH_PEPPER` secret, not as plaintext. Cloudflare Workers currently caps PBKDF2 at 100,000 iterations, below OWASP's PBKDF2-SHA-256 recommendation; the separate pepper helps protect hashes if only the database is exposed. Keep a secure backup of the pepper: losing it means existing passwords must be reset with the account script.
 
 ## Checks
 
@@ -39,32 +67,38 @@ Browser tests require Playwright Chromium (`npx playwright install chromium`) or
 
 ## Deploy to Cloudflare
 
-Deployment is optional. Running the app locally does not publish it. A deployed instance uses Cloudflare Workers for the application, D1 for data, and Google OAuth for sign-in. There is no public registration or default production administrator.
+Deployment is optional. Running the app locally does not publish it. A deployed instance uses Cloudflare Workers for the application and D1 for data. Before deploying, create a D1 database with `npx wrangler d1 create music-journal` and choose the `workers.dev` address or custom domain for the app.
 
-Before deployment, create a Cloudflare D1 database and a Google OAuth web client. Configure the Google callback URL as `https://YOUR-JOURNAL/auth/callback` and request the `openid`, `email`, and `profile` scopes. If Google's consent screen is in testing mode, add invited users there as well as to Music Journal's account allowlist.
-
-1. Log in to Cloudflare with `npx wrangler login`.
-2. Create the database with `npx wrangler d1 create music-journal`, then replace the placeholder `database_id` in `wrangler.jsonc` with the returned ID.
+1. Log in with `npx wrangler login`.
+2. Replace the placeholder `database_id` in `wrangler.jsonc` with the UUID returned by the D1 create command.
 3. Set `vars.APP_ORIGIN` in `wrangler.jsonc` to the exact public HTTPS origin, with no trailing slash.
-4. Save the OAuth credentials as Worker secrets:
+4. Apply migrations and deploy the Worker once (this revokes any sessions from a prior authentication version):
 
    ```sh
-   npx wrangler secret put GOOGLE_CLIENT_ID
-   npx wrangler secret put GOOGLE_CLIENT_SECRET
+   npx wrangler d1 migrations apply music-journal --remote
+   npm run deploy
    ```
 
-5. Apply migrations with `npx wrangler d1 migrations apply music-journal --remote`.
-6. Generate the first administrator's SQL with `node scripts/bootstrap-admin.mjs YOUR-GOOGLE-EMAIL`. Review `private/bootstrap-admin.sql`, then apply it with `npx wrangler d1 execute music-journal --remote --file private/bootstrap-admin.sql`. Keep the generated file private; it is ignored by Git. The first administrator can then authorize later accounts in Settings.
-7. Build and deploy with `npm run deploy`.
+5. Generate a random secret with `openssl rand -hex 32`. Save it in your password manager, then configure it as a Worker secret with `npx wrangler secret put AUTH_PEPPER`. Wrangler deploys the secret as a Worker version. Enter that same secret when the account script prompts for it in remote mode. Never put it in `wrangler.jsonc` or commit it.
 
-Do not set `DEV_AUTH` in production. Review Cloudflare [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) and [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) for current service constraints. Production Google sign-in and macOS Music capture should be verified with the accounts and devices you plan to use.
+6. Create your first administrator:
 
-For local Google OAuth testing, add `http://127.0.0.1:5173/auth/callback` to the Google client's allowed redirect URLs, put the client ID and secret in the ignored `.dev.vars`, and restart the app. Never commit credentials.
+   ```sh
+   node scripts/manage-user.mjs --remote --role admin you@example.com
+   ```
+
+   Enter the exact `AUTH_PEPPER` value configured in step 4, then choose a password. The app is reachable at the configured origin; only accounts you create or authorize can sign in.
+
+For new accounts, authorize the email in Settings and then run `node scripts/manage-user.mjs --remote person@example.com` from your machine to set their password. To reset a password, run that command again. No email provider or Google OAuth client is needed.
+
+Cloudflare Workers Free allows 10 ms of CPU time per request, while password hashing adds CPU work. Verify password sign-in on your deployed account; if it exceeds the Free limit, Workers Paid has a higher CPU limit. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/).
+
+Do not set `DEV_AUTH` in production. Review Cloudflare [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) and [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) for current service constraints. If using a custom domain, configure it for the Worker and set `APP_ORIGIN` to its HTTPS origin.
 
 ## Privacy and access
 
 - Notes, entries, tokens, and sessions are scoped to the signed-in account.
-- Google access and refresh tokens are not retained. Session and capture tokens are stored as hashes.
+- Password hashes use a random salt and the server-side `AUTH_PEPPER`. Session and capture tokens are stored as hashes.
 - A capture token can only call the capture endpoint. Duplicate captures do not overwrite existing notes or metadata.
 - Disabling an account revokes its sessions and capture tokens while preserving its entries.
 - The service worker caches public application files only; private API responses are not cached.

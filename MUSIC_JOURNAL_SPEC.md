@@ -10,18 +10,18 @@ An invitation-only, multi-user journal of albums and individual songs. Each entr
 
 - Vue 3 + TypeScript + Vite, Tailwind integration and application CSS.
 - One Cloudflare Worker using Hono, with Workers Static Assets for the built frontend.
-- D1/SQLite for accounts, notes, sessions, OAuth state, token hashes, and authorization audit events.
-- Google OAuth for identity; no Supabase, Netlify, paid identity provider, or Apple login in the initial version.
+- D1/SQLite for accounts, notes, sessions, rate-limit buckets, token hashes, and authorization audit events.
+- Email/password authentication; account creation and password resets are performed by a local CLI script. No public registration or email recovery.
 - iTunes catalog search for metadata and remote artwork. No R2 uploads.
 - Installable web app shell; network required for private journal operations. Never cache API responses or personal records in the service worker.
 
 ## Authorization
 
-`authorized_accounts` contains unique case-insensitive email, stable Google subject bound on first successful verified login, role (`admin`/`user`), enabled state, created/updated timestamps, authorizing administrator, and last login. Bootstrap the first administrator with a local SQL-generation script; manage later users in the application. No self-registration.
+`authorized_accounts` contains unique case-insensitive email, salted password hash, role (`admin`/`user`), enabled state, created/updated timestamps, authorizing administrator, and last login. Create the first administrator and set/reset passwords with `scripts/manage-user.mjs`; administrators can authorize later email addresses in the application. No self-registration. The unused `google_subject` column remains for compatibility with existing D1 databases.
 
 Every request loads the active account from D1. Every personal-data query is scoped to that account, including administrators. Disablement atomically revokes sessions and capture tokens without deleting notes. Re-enabling restores library access after a new sign-in. A SQLite trigger protects the final active administrator even under concurrent updates. Account additions and changes append audit records.
 
-Google sign-in uses PKCE, nonce, state bound to an HttpOnly cookie, single-use expiring server-side state, and cryptographic ID-token verification. Cookie writes enforce the configured origin. Sessions expire after seven days; cookies are Secure in HTTPS deployment. Session and capture credentials are hashed in D1. Dev sign-in is explicitly enabled only in ignored local variables and requires localhost request and app origins.
+Passwords use PBKDF2-SHA-256 with a random per-password salt, 100,000 iterations (the Workers runtime cap), and a secret pepper stored outside D1. Login attempts are rate limited by IP and globally. The account script prompts for passwords without echoing them; no password recovery email is sent. Cookie writes enforce the configured origin. Sessions expire after seven days; cookies are Secure in HTTPS deployment. Session and capture credentials are hashed in D1. Dev sign-in is explicitly enabled only in ignored local variables and requires localhost request and app origins.
 
 ## Capture
 
@@ -31,7 +31,7 @@ Entry identity normalizes Unicode, case, and outer whitespace. It includes kind,
 
 ## Validation and delivery
 
-API tests run the bundled Worker handler against isolated SQLite, with an optional Miniflare/D1 mode, to verify identity isolation, duplicates, authorization, revocation, origin validation, last-admin protection, and input handling. Browser tests exercise the local application against a real Worker and D1. Real Google OAuth and macOS Music automation need account/device verification after configuration. No deployment is performed as part of initial implementation.
+API tests run the bundled Worker handler against isolated SQLite, with an optional Miniflare/D1 mode, to verify identity isolation, duplicates, authorization, revocation, origin validation, last-admin protection, and input handling. Browser tests exercise the local application against a real Worker and D1. Real Cloudflare password sign-in and macOS Music automation need account/device verification after configuration. No deployment is performed as part of initial implementation.
 
 ## Deliberately separate
 

@@ -43,7 +43,7 @@ test('catalog selection, duplicate preservation, errors, and token/admin control
   await expect(page.getByText('Already in your journal. Your original notes are unchanged.')).toBeVisible();await expect(page.getByText('Keep this note.')).toBeVisible()
   await page.getByRole('button',{name:'Settings',exact:true}).click();await page.getByRole('button',{name:'Create token'}).click();await expect(page.getByText('Copy your token now. It’s shown only once.')).toBeVisible()
   page.once('dialog',d=>d.accept());await page.getByRole('button',{name:'Revoke',exact:true}).click();await expect(page.getByText('No active tokens yet.')).toBeVisible()
-  await page.getByRole('button',{name:'Authorized accounts',exact:true}).click();await page.getByLabel('Google email').fill('friend@example.com');await page.getByRole('button',{name:'Authorize account'}).click();await expect(page.locator('.account-identity').filter({hasText:'friend@example.com'})).toBeVisible()
+  await page.getByRole('button',{name:'Authorized accounts',exact:true}).click();await page.getByLabel('Email', {exact:true}).fill('friend@example.com');await page.getByRole('button',{name:'Authorize account'}).click();await expect(page.locator('.account-identity').filter({hasText:'friend@example.com'})).toBeVisible()
   page.once('dialog',d=>d.accept());await page.locator('.account-row').filter({hasText:'local@example.test'}).getByRole('button',{name:'Disable'}).click();await expect(page.getByText('The last administrator must remain active.')).toBeVisible()
 })
 test('mobile layout, unsaved-change protection, and keyboard dialog behavior',async({page})=>{

@@ -8,6 +8,7 @@
     "dev:api": "wrangler dev --ip 127.0.0.1 --port 8787",
     "db:local": "wrangler d1 migrations apply music-journal --local",
     "setup:local": "node scripts/setup-local.mjs",
+    "users": "node scripts/manage-user.mjs",
     "typecheck": "vue-tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "build": "npm run typecheck && vite build",
     "test": "esbuild worker/index.ts --bundle --format=esm --platform=browser --outfile=.test/worker.js && vitest run",
@@ -17,7 +18,6 @@
   },
   "dependencies": {
     "hono": "^4.10.0",
-    "jose": "^6.1.0",
     "vue": "^3.5.0",
     "zod": "^4.1.0"
   },

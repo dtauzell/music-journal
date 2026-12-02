@@ -13,7 +13,7 @@ def sql(value):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--candidates',type=Path,default=Path('private/apple-journal/candidates.json'))
-    p.add_argument('--email',required=True,help='Authorized Google account email')
+    p.add_argument('--email',required=True,help='Email address of an authorized account')
     p.add_argument('--output',type=Path,default=Path('private/apple-journal/import.sql'))
     args=p.parse_args()
     email=args.email.strip().lower()

@@ -1,9 +1,26 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "music-journal",
-  "main": "worker/index.ts",
-  "compatibility_date": "2025-11-25",
-  "assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*", "/auth/*"] },
-  "d1_databases": [{ "binding": "DB", "database_name": "music-journal", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
-  "vars": { "APP_ORIGIN": "http://127.0.0.1:5173" }
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "music-journal",
+	"main": "worker/index.ts",
+	"compatibility_date": "2025-11-25",
+	"assets": {
+		"directory": "./dist",
+		"binding": "ASSETS",
+		"not_found_handling": "single-page-application",
+		"run_worker_first": [
+			"/api/*",
+			"/auth/*"
+		]
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "music-journal",
+			"database_id": "bb67f1a9-8447-4789-89a5-ab8754038e77",
+			"migrations_dir": "migrations"
+		}
+	],
+	"vars": {
+		"APP_ORIGIN": "https://music-journal.dtauzell.workers.dev"
+	}
 }

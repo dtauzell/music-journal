@@ -137,8 +137,8 @@ describe('tokens and administration',()=>{
   })
 })
 describe('login/session defenses',()=>{
-  it('rejects forged OAuth callbacks and consumes no session',async()=>{
-    const r=await call('/auth/callback?state=forged&code=fake','GET',undefined,'');expect(r.status).toBe(302);expect(r.headers.get('Location')).toContain('auth_error=')
+  it('does not expose removed OAuth routes',async()=>{
+    const r=await call('/auth/callback','GET',undefined,'');expect(r.status).toBe(404)
   })
   it('does not allow local development login on a public hostname',async()=>{
     const r=await mf.dispatchFetch('https://journal.example/auth/dev',{method:'POST',headers:{Origin:origin}});expect(r.status).toBe(404)

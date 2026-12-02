@@ -1,6 +1,10 @@
-import { existsSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, writeFileSync, appendFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 if (!existsSync('.dev.vars')) writeFileSync('.dev.vars', 'DEV_AUTH="true"\nAPP_ORIGIN="http://127.0.0.1:5173"\n', {mode:0o600})
+const vars=readFileSync('.dev.vars','utf8')
+if (!/^AUTH_PEPPER=/m.test(vars)) appendFileSync('.dev.vars',`AUTH_PEPPER="${randomBytes(32).toString('hex')}"\n`)
+chmodSync('.dev.vars',0o600)
 // Wrangler expects the asset directory even when Vite serves the frontend.
 mkdirSync('dist', {recursive:true})
 if (!existsSync('dist/index.html')) writeFileSync('dist/index.html','<!doctype html><p>Run npm run dev to open Music Journal.</p>')
