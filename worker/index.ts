@@ -77,7 +77,7 @@ app.get('/api/config', c => c.json({ devAuth: devAllowed(c.env, c.req.url), pass
 app.post('/auth/login', async c => {
   const data=z.object({email:z.email().trim().max(254).transform(v=>v.toLowerCase()),password:z.string().min(1).max(1024)}).parse(await c.req.json())
   const pepper=c.env.AUTH_PEPPER
-  if (!pepper || pepper.length < 32) fail(503,'Password sign-in is not configured. See README.md.')
+  if (typeof pepper !== 'string' || pepper.length < 32) return fail(503,'Password sign-in is not configured. See README.md.')
   const window = Math.floor(Date.now() / 60000)
   const bucket = await hash(c.req.header('CF-Connecting-IP') || 'local')
   const attempts = await c.env.DB.batch([
@@ -90,8 +90,8 @@ app.post('/auth/login', async c => {
     return c.json({error:'Too many sign-in attempts. Try again in a minute.'},429)
   }
   const account=await c.env.DB.prepare('SELECT * FROM authorized_accounts WHERE email=? COLLATE NOCASE').bind(data.email).first<Account & {password_hash:string}>()
-  const stored=account?.password_hash || ''
-  if (!await verifyPassword(data.password,stored,pepper) || !account?.enabled) fail(401,'Email or password is incorrect.')
+  const passwordValid=await verifyPassword(data.password,account?.password_hash || '',pepper)
+  if (!account || account.enabled !== 1 || !passwordValid) return fail(401,'Email or password is incorrect.')
   const token=random(), expires=Date.now()+7*86400000, passwordHash=account.password_hash
   const issued=await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(Date.now()),
