@@ -2,6 +2,7 @@
 import { ref, reactive, computed, watch, onMounted, nextTick } from 'vue'
 import Icon from './Icon.vue'
 import Cover from './Cover.vue'
+const deployTag = import.meta.env.VITE_DEPLOY_TAG
 type Entry = { id?: string; kind:'album'|'song'; title:string; artist:string; album:string; notes:string; genre:string; artwork_url:string; music_url:string; catalog_id:string; created_at?:string; updated_at?:string }
 type User = { id:string; email:string; role:'admin'|'user' }
 type Account = User & { enabled:number; has_password:number; last_login_at:string|null; created_at:string }
@@ -142,6 +143,7 @@ function exportData() { window.location.assign('/api/export') }
         <section v-if="settingsTab==='data'" class="settings-panel"><h2>Export your journal</h2><p>Download all your albums, songs, notes, artwork links, and original dates in a portable JSON file.</p><button class="primary" :disabled="busy" @click="exportData"><Icon name="download"/>Export my journal</button><hr><h3>Signed in as {{ user.email }}</h3><p>Your library is private to your account, including from other administrators in the app.</p><button class="secondary" :disabled="busy" @click="logout">Sign out</button></section>
         <section v-if="settingsTab==='accounts' && user.role==='admin'" class="settings-panel wide"><h2>Authorized accounts</h2><p>Authorize an email address to give someone their own private journal. Use the local account script to create a password or reset one.</p><form class="inline-form" @submit.prevent="addAccount"><label>Email<input v-model="invite.email" type="email" required placeholder="friend@example.com" maxlength="254"></label><label>Role<select v-model="invite.role"><option value="user">User</option><option value="admin">Administrator</option></select></label><button class="primary" :disabled="busy">Authorize account</button></form><div class="account-list"><div v-for="a in accounts" :key="a.id" class="account-row"><div class="avatar">{{ a.email[0].toUpperCase() }}</div><div class="account-identity"><strong>{{ a.email }} <span v-if="a.id===user.id" class="small muted">(you)</span></strong><span>{{ !a.enabled ? 'Disabled' : !a.has_password ? 'Password not set · use the account script' : a.last_login_at ? `Last login ${date(a.last_login_at)}` : 'Has not signed in yet' }}</span></div><select :value="a.role" :aria-label="`Role for ${a.email}`" :disabled="busy" @change="changeRole(a,$event)"><option value="user">User</option><option value="admin">Administrator</option></select><button :class="a.enabled?'text-danger':'secondary'" :disabled="busy" @click="changeAccount(a,{enabled:!a.enabled})">{{ a.enabled?'Disable':'Enable' }}</button></div></div><h3 class="audit-title">Recent account activity</h3><p v-if="!audit.length" class="muted">Account changes will appear here.</p><div v-for="event in audit" :key="event.id" class="audit-row"><span>{{ event.actor_email }} · {{ event.action }} · {{ event.target_email }}</span><time>{{ date(event.created_at) }}</time></div></section>
       </div>
+      <footer v-if="deployTag" class="deployment-footer">Version {{ deployTag }}</footer>
     </main>
   </div>
 

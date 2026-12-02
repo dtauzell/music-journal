@@ -7,6 +7,13 @@
 
 .apple-link{display:inline-flex;align-items:center;gap:5px;color:#365e3e;font-size:.75rem}.apple-link:hover{text-decoration:underline}
 
+.deployment-footer {
+  padding: 16px 20px;
+  color: var(--muted);
+  font-size: .75rem;
+  text-align: center;
+}
+
 /* Let the library controls shrink and wrap within the available width. */
 .library-toolbar .search-sort {
   min-width: 0;
