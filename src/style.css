@@ -6,3 +6,41 @@
 .genre-sidebar{margin-top:32px;min-height:0;overflow-y:auto;overscroll-behavior:contain}.genre-sidebar nav button{width:100%;padding:9px 14px;overflow-wrap:anywhere}.genre-sidebar nav{gap:2px}.profile{flex-shrink:0}@media(max-width:650px){.genre-sidebar{display:none}}
 
 .apple-link{display:inline-flex;align-items:center;gap:5px;color:#365e3e;font-size:.75rem}.apple-link:hover{text-decoration:underline}
+
+/* Let the library controls shrink and wrap within the available width. */
+.library-toolbar .search-sort {
+  min-width: 0;
+}
+.card-copy footer {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.card-copy {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 650px) {
+  .library-toolbar .search-sort {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .library-toolbar .search-field {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+  }
+  .library-toolbar .search-sort > select {
+    width: 100%;
+    max-width: none;
+  }
+  .library-actions .filter-tabs {
+    gap: 2px;
+  }
+  .library-actions .filter-tabs button {
+    padding-inline: 6px;
+  }
+  .library-toolbar .search-field input,
+  .library-toolbar .search-sort > select {
+    font-size: 16px;
+  }
+}
