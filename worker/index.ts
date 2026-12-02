@@ -63,6 +63,17 @@ app.onError((error, c) => {
 app.get('/api/config', c => c.json({ devAuth: devAllowed(c.env, c.req.url), googleConfigured: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET) }))
 app.get('/auth/google', async c => {
   if (!c.env.GOOGLE_CLIENT_ID || !c.env.GOOGLE_CLIENT_SECRET) fail(503, 'Google sign-in has not been configured. See README.md.')
+  const window = Math.floor(Date.now() / 60000)
+  const bucket = await hash(c.req.header('CF-Connecting-IP') || 'local')
+  const attempts = await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM oauth_attempts WHERE expires_at < ?').bind(Date.now()),
+    c.env.DB.prepare('INSERT INTO oauth_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(`${bucket}:${window}`, Date.now()+120000),
+    c.env.DB.prepare('INSERT INTO oauth_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts').bind(`global:${window}`, Date.now()+120000)
+  ])
+  if (Number((attempts[1].results[0] as {attempts:number}).attempts) > 10 || Number((attempts[2].results[0] as {attempts:number}).attempts) > 300) {
+    c.header('Retry-After', '60')
+    return c.json({error:'Too many sign-in attempts. Try again in a minute.'},429)
+  }
   const state = random(), verifier = random(), nonce = random()
   const challengeBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))
   const challenge = btoa(String.fromCharCode(...challengeBytes)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','')
@@ -90,13 +101,17 @@ app.get('/auth/callback', async c => {
     // A bound subject always takes precedence; email is used only for first login.
     const account = await c.env.DB.prepare('SELECT * FROM authorized_accounts WHERE google_subject = ? OR (google_subject IS NULL AND email = ?) ORDER BY google_subject IS NULL LIMIT 1').bind(payload.sub, payload.email.toLowerCase()).first<Account>()
     if (!account?.enabled) return c.redirect('/?auth_error=This%20Google%20account%20is%20not%20authorized.')
+    if (!account.google_subject && !payload.email.toLowerCase().endsWith('@gmail.com') && typeof payload.hd !== 'string') {
+      return c.redirect('/?auth_error=This%20account%20requires%20administrator%20identity%20verification%20before%20first%20sign-in.')
+    }
     const bound = await c.env.DB.prepare('UPDATE authorized_accounts SET google_subject=?, last_login_at=? WHERE id=? AND enabled=1 AND (google_subject IS NULL OR google_subject=?) RETURNING id').bind(payload.sub, now(), account.id, payload.sub).first()
     if (!bound) return c.redirect('/?auth_error=This%20Google%20account%20is%20not%20authorized.')
     const token = random()
-    await c.env.DB.batch([
+    const issued = await c.env.DB.batch([
       c.env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(Date.now()),
-      c.env.DB.prepare('INSERT INTO sessions VALUES (?,?,?)').bind(await hash(token), account.id, Date.now() + 7 * 86400000)
+      c.env.DB.prepare('INSERT INTO sessions SELECT ?,id,? FROM authorized_accounts WHERE id=? AND enabled=1 RETURNING user_id').bind(await hash(token), Date.now() + 7 * 86400000, account.id)
     ])
+    if (!issued[1].results.length) return c.redirect('/?auth_error=Account%20is%20disabled')
     setCookie(c, sessionCookie(c.env), token, { httpOnly: true, secure: secure(c.env), sameSite: 'Lax', path: '/', maxAge: 7 * 86400 })
     return c.redirect('/')
   } catch { return c.redirect('/?auth_error=Google%20sign-in%20failed.%20Please%20try%20again.') }
@@ -129,6 +144,8 @@ app.use('/api/*', async (c, next) => {
     if (token) account = await c.env.DB.prepare('SELECT a.* FROM sessions s JOIN authorized_accounts a ON a.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND a.enabled=1').bind(await hash(token),Date.now()).first<Account>()
   }
   if (!account) fail(401, 'Please sign in to continue')
+  const expectedUser = c.req.header('X-Journal-User')
+  if (expectedUser && expectedUser !== account!.id) fail(409, 'Account changed. Please sign in again.')
   c.set('user', account!)
   await next()
 })
@@ -139,20 +156,62 @@ const entrySchema = z.object({ kind: z.enum(['album','song']).default('album'), 
 type EntryInput = z.infer<typeof entrySchema>
 export function identity(e: EntryInput) { return JSON.stringify([e.kind, e.artist.normalize('NFKC').trim().toLowerCase(), e.title.normalize('NFKC').trim().toLowerCase(), e.kind === 'song' ? e.album.normalize('NFKC').trim().toLowerCase() : '']) }
 app.get('/api/entries', async c => {
-  const page = Math.max(1, Math.min(100000, Number(c.req.query('page')) || 1))
-  const q = (c.req.query('q') || '').trim().slice(0,200).toLowerCase()
-  const kind = ['album','song'].includes(c.req.query('kind') || '') ? c.req.query('kind') : ''
-  const genre = (c.req.query('genre') || '').trim().slice(0,100)
-  const sorts: Record<string,string> = { updated: 'updated_at DESC, id', added: 'created_at DESC, id', added_oldest: 'created_at ASC, id', updated_oldest: 'updated_at ASC, id', artist: 'artist COLLATE NOCASE, title COLLATE NOCASE, id', title: 'title COLLATE NOCASE, id' }
-  const where = "user_id=? AND (?='' OR instr(lower(title || ' ' || artist || ' ' || notes || ' ' || album),?)>0) AND (?='' OR kind=?) AND (?='' OR genre = ? COLLATE NOCASE)"
-  const args = [c.get('user').id,q,q,kind,kind,genre,genre]
-  const [rows,total,stats,genres] = await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT * FROM entries WHERE ${where} ORDER BY ${sorts[c.req.query('sort') || ''] || sorts.updated} LIMIT 60 OFFSET ?`).bind(...args,(page-1)*60),
-    c.env.DB.prepare(`SELECT count(*) AS total FROM entries WHERE ${where}`).bind(...args),
-    c.env.DB.prepare("SELECT count(*) AS total, sum(kind='album') AS albums, sum(kind='song') AS songs, sum(notes!='') AS with_notes FROM entries WHERE user_id=?").bind(c.get('user').id),
-    c.env.DB.prepare("SELECT DISTINCT genre COLLATE NOCASE AS genre FROM entries WHERE user_id=? AND genre != '' ORDER BY genre COLLATE NOCASE").bind(c.get('user').id)
-  ])
-  return c.json({ entries: rows.results, total: (total.results[0] as {total:number}).total, stats: stats.results[0], genres: genres.results.map((r: any) => r.genre), page })
+  const page = Math.max(1, Math.min(100000, Math.floor(Number(c.req.query('page')) || 1)))
+  const userId = c.get('user').id
+  const query = (c.req.query('q') || '').trim().slice(0, 200).toLowerCase()
+  const kind = ['album', 'song'].includes(c.req.query('kind') || '') ? c.req.query('kind') : ''
+  const genre = (c.req.query('genre') || '').trim().slice(0, 100)
+  const sorts: Record<string, string> = {
+    updated: 'updated_at DESC, id',
+    updated_oldest: 'updated_at ASC, id',
+    added: 'created_at DESC, id',
+    added_oldest: 'created_at ASC, id',
+    artist: 'artist COLLATE NOCASE, title COLLATE NOCASE, id',
+    title: 'title COLLATE NOCASE, id'
+  }
+  const conditions = ['user_id = ?']
+  const parameters: string[] = [userId]
+  if (query) {
+    conditions.push("instr(lower(title || ' ' || artist || ' ' || notes || ' ' || album), ?) > 0")
+    parameters.push(query)
+  }
+  if (kind) {
+    conditions.push('kind = ?')
+    parameters.push(kind)
+  }
+  if (genre) {
+    conditions.push('genre = ? COLLATE NOCASE')
+    parameters.push(genre)
+  }
+  const where = conditions.join(' AND ')
+  const requestedSort = c.req.query('sort') || 'updated'
+  const order = Object.hasOwn(sorts, requestedSort) ? sorts[requestedSort] : sorts.updated
+  const includeMetadata = c.req.query('metadata') !== '0'
+  const reuseMetadataTotal = includeMetadata && conditions.length === 1
+  const queries = [c.env.DB.prepare(`SELECT * FROM entries WHERE ${where} ORDER BY ${order} LIMIT 60 OFFSET ?`).bind(...parameters, (page - 1) * 60)]
+  if (!reuseMetadataTotal) {
+    queries.push(c.env.DB.prepare(`SELECT count(*) AS total FROM entries WHERE ${where}`).bind(...parameters))
+  }
+  if (includeMetadata) {
+    queries.push(
+      c.env.DB.prepare("SELECT count(*) AS total, coalesce(sum(kind='album'),0) AS albums, coalesce(sum(kind='song'),0) AS songs, coalesce(sum(notes!=''),0) AS with_notes FROM entries WHERE user_id=?").bind(userId),
+      c.env.DB.prepare("SELECT DISTINCT genre COLLATE NOCASE AS genre FROM entries WHERE user_id=? AND genre != '' ORDER BY genre COLLATE NOCASE").bind(userId)
+    )
+  }
+  // Keep the list and its counts in the same D1 batch snapshot.
+  const result = await c.env.DB.batch(queries)
+  const metadataIndex = reuseMetadataTotal ? 1 : 2
+  const stats = includeMetadata ? result[metadataIndex].results[0] : undefined
+  const total = reuseMetadataTotal ? stats : result[1].results[0]
+  return c.json({
+    entries: result[0].results,
+    total: (total as { total: number }).total,
+    ...(includeMetadata ? {
+      stats,
+      genres: result[metadataIndex + 1].results.map(row => (row as { genre: string }).genre)
+    } : {}),
+    page
+  })
 })
 async function saveEntry(db: D1Database, user: string, data: EntryInput) {
   const stamp = now(), key = identity(data), entryId = id()
@@ -208,7 +267,8 @@ app.get('/api/tokens', async c => c.json({ tokens: (await c.env.DB.prepare('SELE
 app.post('/api/tokens', async c => {
   const {name} = z.object({name:z.string().trim().min(1).max(80)}).parse(await c.req.json())
   const token = `mj_${random()}`, tokenId = id()
-  await c.env.DB.prepare('INSERT INTO api_tokens(id,user_id,name,token_hash,created_at) VALUES(?,?,?,?,?)').bind(tokenId,c.get('user').id,name,await hash(token),now()).run()
+  const issued = await c.env.DB.prepare('INSERT INTO api_tokens(id,user_id,name,token_hash,created_at) SELECT ?,id,?,?,? FROM authorized_accounts WHERE id=? AND enabled=1 RETURNING id').bind(tokenId,name,await hash(token),now(),c.get('user').id).first()
+  if (!issued) fail(403, 'Account is disabled')
   return c.json({ id:tokenId, token },201)
 })
 app.delete('/api/tokens/:id', async c => {

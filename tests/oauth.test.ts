@@ -1,11 +1,11 @@
 import { beforeAll,afterAll,it,expect } from 'vitest'
 import { TestRuntime as Miniflare } from './runtime'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { generateKeyPair,exportJWK,SignJWT } from 'jose'
 let mf:InstanceType<typeof Miniflare>,db:any,keys:Awaited<ReturnType<typeof generateKeyPair>>,publicKey:Record<string,unknown>
 let claims:Record<string,unknown>={},subject='google-user-1',email='allowed@example.com',nonce='',seenVerifier=''
 const origin='https://journal.example'
-async function signedToken(){ return new SignJWT({email,email_verified:true,nonce,...claims}).setProtectedHeader({alg:'RS256',kid:'test-key'}).setSubject(subject).setIssuer('https://accounts.google.com').setAudience('test-client').setIssuedAt().setExpirationTime('5m').sign(keys.privateKey) }
+async function signedToken(){ return new SignJWT({email,email_verified:true,hd:'example.com',nonce,...claims}).setProtectedHeader({alg:'RS256',kid:'test-key'}).setSubject(subject).setIssuer('https://accounts.google.com').setAudience('test-client').setIssuedAt().setExpirationTime('5m').sign(keys.privateKey) }
 beforeAll(async()=>{
   keys=await generateKeyPair('RS256');publicKey={...await exportJWK(keys.publicKey),kid:'test-key',alg:'RS256',use:'sig'}
   mf=new Miniflare({modules:true,scriptPath:'.test/worker.js',compatibilityDate:'2025-11-25',d1Databases:['DB'],bindings:{APP_ORIGIN:origin,GOOGLE_CLIENT_ID:'test-client',GOOGLE_CLIENT_SECRET:'test-secret'},outboundService:async request=>{
@@ -13,7 +13,7 @@ beforeAll(async()=>{
     if(request.url==='https://oauth2.googleapis.com/token') {const form=await request.formData();seenVerifier=String(form.get('code_verifier'));return new Response(JSON.stringify({id_token:await signedToken()}),{headers:{'Content-Type':'application/json'}})}
     return new Response('Unexpected provider request',{status:500})
   }})
-  db=await mf.getD1Database('DB');await db.exec(readFileSync('migrations/0001_initial.sql','utf8').replaceAll('\n',' ')); await db.exec(readFileSync('migrations/0002_genre.sql','utf8'))
+  db=await mf.getD1Database('DB');for (const file of readdirSync('migrations').filter(name=>name.endsWith('.sql')).sort()) await db.exec(readFileSync('migrations/'+file,'utf8').replaceAll('\n',' '))
   await db.prepare("INSERT INTO authorized_accounts(id,email,role,created_at,updated_at) VALUES('user','allowed@example.com','admin',?,?)").bind(new Date().toISOString(),new Date().toISOString()).run()
 })
 afterAll(async()=>mf?.dispose())
@@ -49,4 +49,20 @@ it('rejects disabled accounts and prevents OAuth cookie substitution',async()=>{
   await db.prepare("UPDATE authorized_accounts SET enabled=0 WHERE id='user'").run()
   const s=await start();const forged=await finish(s.state,'__Host-mj_oauth=wrong');expect(forged.headers.get('Location')).toContain('Invalid')
   const r=await finish(s.state,s.cookie);expect(r.headers.get('Location')).toContain('not%20authorized')
+})
+
+it('requires administrator verification for first binding of an unmanaged email',async()=>{
+  await db.prepare("INSERT INTO authorized_accounts(id,email,role,created_at,updated_at) VALUES('unmanaged','unmanaged@example.net','user','2026-01-01','2026-01-01')").run()
+  email='unmanaged@example.net';subject='unmanaged-google';claims={hd:undefined}
+  const attempt=await start();const response=await finish(attempt.state,attempt.cookie)
+  expect(response.headers.get('Location')).toContain('administrator')
+  expect((await db.prepare("SELECT google_subject FROM authorized_accounts WHERE id='unmanaged'").first() as any).google_subject).toBeNull()
+  claims={};email='allowed@example.com';subject='google-user-1'
+})
+
+it('limits repeated anonymous sign-in initiation',async()=>{
+  let response:Response | undefined
+  for(let attempt=0;attempt<12;attempt++) response=await mf.dispatchFetch(origin+'/auth/google',{redirect:'manual',headers:{'CF-Connecting-IP':'192.0.2.111'}}) as Response
+  expect(response!.status).toBe(429)
+  expect(response!.headers.get('Retry-After')).toBe('60')
 })

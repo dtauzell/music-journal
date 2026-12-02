@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Prepare a reviewable D1 SQL import; never connects to or changes a database."""
+import os
+os.umask(0o077)
+
 import argparse, json, hashlib, uuid
 from pathlib import Path
 

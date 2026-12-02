@@ -5,6 +5,9 @@ Observed format: Entries/*.html with pageHeader/title/bodyText divs and
 Resources/<attachment UUID>.json containing url or mediaURL/albumName/artistName.
 Only Apple Music attachments are candidates. No journal text is sent to a service.
 """
+import os
+os.umask(0o077)
+
 import argparse
 import csv
 import hashlib
@@ -139,7 +142,8 @@ def extract(root, catalog, zone):
 
 def validate_schema(candidates, migration):
     """Dry-run on an isolated in-memory SQLite DB, including retry safety."""
-    db = sqlite3.connect(':memory:'); db.executescript(migration.read_text()); db.executescript((migration.parent/'0002_genre.sql').read_text())
+    db = sqlite3.connect(':memory:'); 
+    for file in sorted(migration.parent.glob('*.sql')): db.executescript(file.read_text())
     db.execute("INSERT INTO authorized_accounts(id,email,role,created_at,updated_at) VALUES('migration-preview','preview@example.test','admin','2026-01-01','2026-01-01')")
     ready = [c for c in candidates if c['status']=='ready']
     for _ in range(2):

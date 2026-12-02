@@ -1,6 +1,6 @@
 import { beforeAll, afterAll, describe, it, expect } from 'vitest'
 import { TestRuntime as Miniflare } from './runtime'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 let mf:InstanceType<typeof Miniflare>, db:any
 const digest=(s:string)=>createHash('sha256').update(s).digest('hex')
@@ -13,7 +13,7 @@ beforeAll(async()=>{
   mf=new Miniflare({modules:true,scriptPath:'.test/worker.js',compatibilityDate:'2025-11-25',d1Databases:['DB'],bindings:{APP_ORIGIN:origin,DEV_AUTH:'true'}})
   db=await mf.getD1Database('DB')
   // exec handles multi-statement SQL, including the last-administrator trigger.
-  await db.exec(readFileSync('migrations/0001_initial.sql','utf8').replaceAll('\n',' ')); await db.exec(readFileSync('migrations/0002_genre.sql','utf8'))
+  for (const file of readdirSync('migrations').filter(name=>name.endsWith('.sql')).sort()) await db.exec(readFileSync('migrations/'+file,'utf8').replaceAll('\n',' '))
   for(const [id,role] of [['admin','admin'],['alice','user'],['bob','user']]){
     await db.prepare('INSERT INTO authorized_accounts(id,email,role,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,`${id}@example.com`,role,new Date().toISOString(),new Date().toISOString()).run()
     await db.prepare('INSERT INTO sessions VALUES(?,?,?)').bind(digest(`${id}-session`),id,Date.now()+86400000).run()
@@ -46,6 +46,20 @@ describe('private journal API',()=>{
     await call(`/api/entries/${made.entry.id}`,'PUT',{...record,title:'Genre test',genre:'Fusion'},'alice-session')
     const exported=await (await call('/api/export','GET',undefined,'alice-session')).json() as any
     expect(exported.entries.find((e:any)=>e.title==='Genre test').genre).toBe('Fusion')
+  })
+  it('returns consistent totals with metadata enabled or omitted across filters', async () => {
+    for (const filter of ['', '&kind=album', '&genre=Fusion', '&q=Changed%20note', '&q=unmatched']) {
+      const full = await (await call('/api/entries?metadata=1' + filter, 'GET', undefined, 'alice-session')).json() as any
+      const lean = await (await call('/api/entries?metadata=0' + filter, 'GET', undefined, 'alice-session')).json() as any
+      expect(lean.total).toBe(full.total)
+      expect(lean.entries).toEqual(full.entries)
+      expect(lean).not.toHaveProperty('stats')
+      expect(lean).not.toHaveProperty('genres')
+      expect(full.stats.total).toBeGreaterThanOrEqual(full.total)
+    }
+    const empty = await (await call('/api/entries')).json() as any
+    expect(empty.stats).toEqual({total:0, albums:0, songs:0, with_notes:0})
+    expect((await call('/api/entries?sort=__proto__')).status).toBe(200)
   })
   it('handles concurrent duplicate captures without overwriting notes or dates',async()=>{
     const a=await (await call('/api/entries','POST',{...record,title:'Blue Train'},'alice-session')).json() as any
@@ -138,4 +152,10 @@ describe('login/session defenses',()=>{
     await db.prepare('INSERT INTO sessions VALUES(?,?,?)').bind(digest('expired'),'alice',Date.now()-1).run()
     expect((await call('/api/me','GET',undefined,'expired')).status).toBe(401)
   })
+})
+
+it('rejects a stale tab using a different account cookie',async()=>{
+  const response=await call('/api/entries','POST',record,'alice-session',{'X-Journal-User':'another-account'})
+  expect(response.status).toBe(409)
+  expect((await response.json() as any).error).toBe('Account changed. Please sign in again.')
 })

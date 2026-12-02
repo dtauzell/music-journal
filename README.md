@@ -87,3 +87,11 @@ Bodies are limited to 80 KB, notes to 50,000 characters, and catalog queries to 
 [Design decisions](MUSIC_JOURNAL_SPEC.md) records the final architecture from the shared planning conversation. The linked conversation did not expose the downloadable Markdown attachments, so this repository documents the visible final decisions rather than claiming to reproduce those files verbatim.
 
 [Apple Journal migration](APPLE_JOURNAL_MIGRATION.md) is a separate one-off task. There is deliberately no import screen, archive parser, or speculative export-format handling in the application. Keep private exports, generated SQL, and migration data under ignored `private/` or `imports/`.
+
+### Authentication safeguards
+
+Sign-in initiation has per-IP and global minute limits. Apply all migrations before using the updated Worker. Local startup applies them automatically.
+
+For the first login, automatic email-to-subject binding supports Gmail and Google Workspace accounts. An unmanaged third-party email requires the administrator to verify its Google subject independently and bind `authorized_accounts.google_subject` through reviewed D1 SQL before signing in. The app displays an identity verification message for these accounts. Existing bound subjects continue to work.
+
+An interrupted save keeps the draft in tab-scoped session storage and restores it after the same account signs in again. Closing the editor or saving removes the saved draft. The application sends its expected account ID on API requests to detect stale tabs after an account switch.
