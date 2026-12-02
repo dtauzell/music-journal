@@ -1,0 +1,39 @@
+{
+  "name": "music-journal",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "wrangler dev --ip 127.0.0.1 --port 8787",
+    "db:local": "wrangler d1 migrations apply music-journal --local",
+    "setup:local": "node scripts/setup-local.mjs",
+    "typecheck": "vue-tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "build": "npm run typecheck && vite build",
+    "test": "esbuild worker/index.ts --bundle --format=esm --platform=browser --outfile=.test/worker.js && vitest run",
+    "test:browser": "playwright test",
+    "deploy": "npm run build && wrangler deploy",
+    "dev:ui": "vite --host 127.0.0.1"
+  },
+  "dependencies": {
+    "hono": "^4.10.0",
+    "jose": "^6.1.0",
+    "vue": "^3.5.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261023.1",
+    "@playwright/test": "^1.56.0",
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "esbuild": "^0.27.0",
+    "miniflare": "^4.20251125.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.9.0",
+    "vite": "7.3.7",
+    "vitest": "4.1.12",
+    "vue-tsc": "^3.1.0",
+    "wrangler": "^4.50.0"
+  }
+}

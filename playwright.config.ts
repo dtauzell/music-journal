@@ -1,0 +1,3 @@
+import { defineConfig } from '@playwright/test'
+import { existsSync } from 'node:fs'
+export default defineConfig({testDir:'tests/browser',fullyParallel:false,workers:1,use:{baseURL:'http://127.0.0.1:5174',channel:process.env.PLAYWRIGHT_CHANNEL || (existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome') ? 'chrome' : undefined),trace:'retain-on-failure'},webServer:[{command:'node scripts/test-server.mjs',url:'http://127.0.0.1:8790/api/config',reuseExistingServer:false},{command:'npx vite --config vite.browser.config.ts',url:'http://127.0.0.1:5174',reuseExistingServer:false}],reporter:'list'})
