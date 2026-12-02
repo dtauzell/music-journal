@@ -1,6 +1,6 @@
 # Music Journal — implemented design
 
-Source: [shared planning conversation](https://chatgpt.com/share/6b0f2084-082c-83e9-a591-e45a39617694). This document consolidates the visible final decisions; it is not a copy of the chat's unavailable downloadable attachments.
+This document consolidates the visible final decisions; it is not a copy of the chat's unavailable downloadable attachments.
 
 ## Product
 
