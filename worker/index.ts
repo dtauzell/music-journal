@@ -3,6 +3,7 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
 import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
+import { albumMusicians, musicianAlbums } from './musicbrainz'
 
 type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number }
 type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; DEV_AUTH?: string }
@@ -204,6 +205,30 @@ async function saveEntry(db: D1Database, user: string, data: EntryInput) {
   const result = await db.prepare('INSERT INTO entries (id,user_id,kind,title,artist,album,notes,artwork_url,music_url,catalog_id,genre,identity_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,identity_key) DO NOTHING RETURNING *').bind(entryId,user,data.kind,data.title,data.artist,data.album,data.notes,data.artwork_url,data.music_url,data.catalog_id,data.genre,key,stamp,stamp).first()
   return { entry: result || await db.prepare('SELECT * FROM entries WHERE user_id=? AND identity_key=?').bind(user,key).first(), created: Boolean(result) }
 }
+app.get('/api/entries/:id/musicians', async c => {
+  const entry = await c.env.DB.prepare("SELECT title, artist FROM entries WHERE id=? AND user_id=? AND kind='album'")
+    .bind(c.req.param('id'), c.get('user').id).first<{ title: string; artist: string }>()
+  if (!entry) return fail(404, 'Album not found.')
+  try {
+    return c.json(await albumMusicians(entry.title, entry.artist))
+  } catch {
+    return fail(502, 'MusicBrainz is unavailable. Try again in a moment.')
+  }
+})
+app.get('/api/musicbrainz/artists/:id/albums', async c => {
+  try {
+    const albums = await musicianAlbums(c.req.param('id'))
+    const saved = await c.env.DB.prepare("SELECT identity_key FROM entries WHERE user_id=? AND kind='album'")
+      .bind(c.get('user').id).all<{ identity_key: string }>()
+    const keys = new Set(saved.results.map(entry => entry.identity_key))
+    return c.json({ albums: albums.filter(album =>
+      !keys.has(identity({ kind: 'album', artist: album.artist, title: album.title, album: '', notes: '', genre: '', artwork_url: '', music_url: '', catalog_id: '' }))
+    ).slice(0, 12) })
+  } catch {
+    return fail(502, 'MusicBrainz is unavailable. Try again in a moment.')
+  }
+})
+
 app.post('/api/entries', async c => { const result = await saveEntry(c.env.DB,c.get('user').id,entrySchema.parse(await c.req.json())); return c.json(result,result.created ? 201 : 200) })
 app.put('/api/entries/:id', async c => {
   const data = entrySchema.parse(await c.req.json())
@@ -229,13 +254,44 @@ async function searchMusic(q: string, kind: string): Promise<EntryInput[]> {
   const r = await fetch(url, { signal: AbortSignal.timeout(8000) })
   if (!r.ok) fail(502, 'Music search is unavailable. You can still add music manually.')
   const body = await r.json() as { results: AppleResult[] }
-  return body.results.map(r => ({ kind: kind === 'song' ? 'song' : 'album', title: kind === 'song' ? r.trackName || r.collectionName : r.collectionName, artist:r.artistName, album: r.collectionName, artwork_url:r.artworkUrl100?.replace('100x100bb','600x600bb') || '', music_url: (kind === 'song' ? r.trackViewUrl : r.collectionViewUrl) || '', catalog_id:String(kind === 'song' ? r.trackId : r.collectionId), notes:'', genre:r.primaryGenreName || '' }))
+  return body.results.map(result => appleEntry(result, kind))
 }
+
+function appleEntry(r: AppleResult, kind: string): EntryInput {
+  return ({ kind: kind === 'song' ? 'song' : 'album', title: kind === 'song' ? r.trackName || r.collectionName : r.collectionName, artist:r.artistName, album: r.collectionName, artwork_url:r.artworkUrl100?.replace('100x100bb','600x600bb') || '', music_url: (kind === 'song' ? r.trackViewUrl : r.collectionViewUrl) || '', catalog_id:String(kind === 'song' ? r.trackId : r.collectionId), notes:'', genre:r.primaryGenreName || '' })
+}
+
+function appleMusicReference(input: string) {
+  let url: URL
+  try { url = new URL(input) } catch { return null }
+  if (url.protocol !== 'https:' || url.hostname !== 'music.apple.com' || url.port || url.username || url.password) return null
+  const path = url.pathname.match(/^\/([a-z]{2})\/(album|song)\/(?:[^/]+\/)?(\d+)\/?$/i)
+  if (!path) return null
+  const track = url.searchParams.get('i')
+  if (track !== null && !/^\d+$/.test(track)) return null
+  return { country: path[1].toUpperCase(), kind: track || path[2].toLowerCase() === 'song' ? 'song' : 'album', id: track ?? path[3], url: url.href }
+}
+
 app.get('/api/search', async c => {
   const q = c.req.query('q')?.trim() || ''
-  if (q.length < 2 || q.length > 200) fail(400, 'Enter 2–200 characters to search')
-  try { return c.json({ results: await searchMusic(q,c.req.query('kind') || 'album') }) }
-  catch { fail(502, 'Music search is unavailable. You can still add music manually.') }
+  const link = appleMusicReference(q)
+  if (q.length > 2048 || (!link && /^https?:\/\//i.test(q))) return fail(400, 'Paste an Apple Music album or song link.')
+  if (!link && (q.length < 2 || q.length > 200)) return fail(400, 'Enter 2–200 characters to search')
+  try {
+    if (!link) return c.json({ results: await searchMusic(q, c.req.query('kind') || 'album') })
+    const url = new URL('https://itunes.apple.com/lookup')
+    url.search = new URLSearchParams({ id: link.id, country: link.country }).toString()
+    const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
+    if (!response.ok) throw new Error('Apple lookup failed')
+    const body = await response.json() as { results: AppleResult[] }
+    const result = body.results.find(item => link.kind === 'song'
+      ? item.wrapperType === 'track' && String(item.trackId) === link.id
+      : item.wrapperType === 'collection' && String(item.collectionId) === link.id)
+    const entry = result && appleEntry(result, link.kind)
+    return c.json({ results: entry ? [{ ...entry, music_url: link.url }] : [] })
+  } catch {
+    return fail(502, 'Music search is unavailable. You can still add music manually.')
+  }
 })
 app.post('/api/capture', async c => {
   const data = entrySchema.parse(await c.req.json())
