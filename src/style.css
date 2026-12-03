@@ -51,3 +51,12 @@
     font-size: 16px;
   }
 }
+
+.album-heart {
+  margin-inline-start: auto;
+  font-size: 1.25rem;
+  line-height: 1;
+}
+.album-heart[aria-pressed="true"] {
+  color: #a23450;
+}

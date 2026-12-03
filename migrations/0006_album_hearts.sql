@@ -1,0 +1,1 @@
+ALTER TABLE entries ADD COLUMN hearted INTEGER NOT NULL DEFAULT 0 CHECK (hearted IN (0, 1));

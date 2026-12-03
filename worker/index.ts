@@ -236,13 +236,21 @@ app.put('/api/entries/:id', async c => {
   if (!result) fail(404, 'Entry not found')
   return c.json({ entry: result })
 })
+app.patch('/api/entries/:id/heart', async c => {
+  const { hearted } = z.object({ hearted: z.boolean() }).parse(await c.req.json())
+  const updated = await c.env.DB.prepare(
+    "UPDATE entries SET hearted=? WHERE id=? AND user_id=? AND kind='album' RETURNING hearted"
+  ).bind(Number(hearted), c.req.param('id'), c.get('user').id).first()
+  if (!updated) return fail(404, 'Album not found.')
+  return c.json(updated)
+})
 app.delete('/api/entries/:id', async c => {
   const r = await c.env.DB.prepare('DELETE FROM entries WHERE id=? AND user_id=? RETURNING id').bind(c.req.param('id'),c.get('user').id).first()
   if (!r) fail(404, 'Entry not found')
   return c.json({ ok: true })
 })
 app.get('/api/export', async c => {
-  const {results} = await c.env.DB.prepare('SELECT kind,title,artist,album,notes,artwork_url,music_url,catalog_id,genre,created_at,updated_at FROM entries WHERE user_id=? ORDER BY created_at').bind(c.get('user').id).all()
+  const {results} = await c.env.DB.prepare('SELECT kind,title,artist,album,notes,artwork_url,music_url,catalog_id,genre,hearted,created_at,updated_at FROM entries WHERE user_id=? ORDER BY created_at').bind(c.get('user').id).all()
   c.header('Content-Disposition', 'attachment; filename="music-journal.json"')
   return c.json({ version: 1, exported_at: now(), entries: results })
 })

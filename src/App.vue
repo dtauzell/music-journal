@@ -4,7 +4,7 @@ import Icon from './Icon.vue'
 import Cover from './Cover.vue'
 import MusicDiscovery from './MusicDiscovery.vue'
 const deployTag = import.meta.env.VITE_DEPLOY_TAG
-type Entry = { id?: string; kind:'album'|'song'; title:string; artist:string; album:string; notes:string; genre:string; artwork_url:string; music_url:string; catalog_id:string; created_at?:string; updated_at?:string }
+type Entry = { id?: string; hearted?: number; kind:'album'|'song'; title:string; artist:string; album:string; notes:string; genre:string; artwork_url:string; music_url:string; catalog_id:string; created_at?:string; updated_at?:string }
 type User = { id:string; email:string; role:'admin'|'user' }
 type Account = User & { enabled:number; has_password:number; last_login_at:string|null; created_at:string }
 type Token = { id:string; name:string; created_at:string; last_used_at:string|null }
@@ -19,6 +19,7 @@ const draft = reactive<Entry>(fresh()), original = ref(''), modalError = ref('')
 const tokens = ref<Token[]>([]), tokenName = ref('My Mac'), newToken = ref(''), accounts = ref<Account[]>([]), audit = ref<Audit[]>([])
 const invite = reactive({email:'',role:'user'}), settingsTab = ref('shortcuts')
 const credentials = reactive({email:'',password:''})
+const sharePrefix = location.origin + '/#appleMusic='
 const endpoint = `${location.origin}/api/capture`
 function appleMusicLink(entry: Entry) {
   try {
@@ -59,6 +60,25 @@ async function api<T = any>(path:string, options:RequestInit = {}):Promise<T> {
   return data
 }
 async function perform(fn:()=>Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false } }
+const pendingHearts = reactive(new Set<string>())
+async function toggleHeart(entry: Entry) {
+  const id = entry.id
+  if (!id || pendingHearts.has(id)) return
+  pendingHearts.add(id)
+  error.value = ''
+  try {
+    const result = await api<{ hearted: number }>(`/api/entries/${encodeURIComponent(id)}/heart`, {
+      method: 'PATCH',
+      body: JSON.stringify({ hearted: !entry.hearted })
+    })
+    const current = entries.value.find(item => item.id === id)
+    if (current) current.hearted = result.hearted
+  } catch (cause) {
+    error.value = (cause as Error).message
+  } finally {
+    pendingHearts.delete(id)
+  }
+}
 async function loadLibrary() {
   if(!user.value) return
   const version=++requestVersion; loading.value=true
@@ -68,7 +88,7 @@ async function loadLibrary() {
 }
 watch([query,kind,genre,sort],()=>{ page.value=1 })
 watch([query,kind,genre,sort,page],()=>{ clearTimeout(searchTimer); searchTimer=setTimeout(loadLibrary,200) })
-async function refreshSession() { user.value=await api<User>('/api/me'); await loadLibrary(); await restoreDraft() }
+async function refreshSession() { user.value=await api<User>('/api/me'); await loadLibrary(); await restoreDraft(); await openSharedMusic() }
 onMounted(async()=>{
   window.addEventListener('online',()=>online.value=true); window.addEventListener('offline',()=>online.value=false)
   window.addEventListener('beforeunload',e=>{ if(dialog.value?.open && dirty.value) e.preventDefault() })
@@ -92,6 +112,18 @@ async function findMusic() {
   catch(e) { if(version===searchVersion) modalError.value=(e as Error).message }
   finally { if(version===searchVersion) searching.value=false }
 }
+async function openSharedMusic() {
+  const link = new URLSearchParams(location.hash.slice(1)).get('appleMusic')
+  if (!link || !user.value || dialog.value?.open) return
+  view.value = 'library'
+  await openEditor()
+  search.value = link
+  await findMusic()
+  if (!user.value || !dialog.value?.open) return
+  if (results.value.length === 1) choose(results.value[0])
+  history.replaceState(history.state, '', location.pathname + location.search)
+}
+
 function choose(entry:Entry) { Object.assign(draft,entry); manual.value=true; results.value=[] }
 async function save() {
   if(busy.value) return; busy.value=true; modalError.value=''
@@ -136,13 +168,24 @@ function exportData() { window.location.assign('/api/export') }
       <div v-if="view==='library'" class="page-content library-page">
         <section class="library-toolbar" aria-label="Library controls"><div class="library-actions"><div class="filter-tabs"><button :class="{selected:kind===''}" :aria-pressed="kind===''" @click="kind=''">All music <span>{{ stats.total }}</span></button><button :class="{selected:kind==='album'}" :aria-pressed="kind==='album'" @click="kind='album'">Albums <span>{{ stats.albums || 0 }}</span></button><button :class="{selected:kind==='song'}" :aria-pressed="kind==='song'" @click="kind='song'">Songs <span>{{ stats.songs || 0 }}</span></button></div><button class="primary add-music-button" @click="openEditor()"><Icon name="plus" :size="17"/>Add music</button></div><div class="search-sort"><label class="search-field"><Icon name="search" :size="18"/><input v-model="query" aria-label="Search your library" placeholder="Search music or notes…" maxlength="200"><button v-if="query" class="icon-button" aria-label="Clear search" @click="query=''"><Icon name="close" :size="16"/></button></label><select v-model="genre" aria-label="Filter by genre"><option value="">All genres</option><option v-for="g in genres" :key="g" :value="g">{{ g }}</option></select><select v-model="sort" aria-label="Sort library"><option value="updated">Updated: newest first</option><option value="updated_oldest">Updated: oldest first</option><option value="added">Added: newest first</option><option value="added_oldest">Added: oldest first</option><option value="artist">Artist A–Z</option><option value="title">Title A–Z</option></select><div class="view-toggle"><button class="icon-button" :class="{selected:layout==='grid'}" :aria-pressed="layout==='grid'" aria-label="Grid view" @click="layout='grid'"><Icon name="grid" :size="17"/></button><button class="icon-button" :class="{selected:layout==='list'}" :aria-pressed="layout==='list'" aria-label="List view" @click="layout='list'"><Icon name="list" :size="19"/></button></div></div></section>
         <div class="results-label"><span>{{ loading ? 'Loading your music…' : `${total} ${total===1?'entry':'entries'}` }}</span><span v-if="stats.with_notes">{{ stats.with_notes }} with notes</span></div>
-        <div v-if="entries.length" :class="['music-grid',{ 'music-list':layout==='list' }]" :aria-busy="loading"><article v-for="entry in entries" :key="entry.id" class="music-card"><button class="cover-button" :aria-label="`Edit ${entry.title}`" @click="openEditor(entry)"><Cover :url="entry.artwork_url" :title="entry.title" :artist="entry.artist"/><span class="cover-edit"><Icon name="edit" :size="16"/>Open journal entry</span></button><div class="card-copy"><div class="card-kind"><Icon :name="entry.kind==='album'?'disc':'note'" :size="13"/>{{ entry.kind }}</div><button class="card-title" @click="openEditor(entry)">{{ entry.title }}</button><p class="artist">{{ entry.artist }}<span v-if="entry.genre"> · {{ entry.genre }}</span></p><p :class="['note-preview',{ 'no-note':!entry.notes }]">{{ entry.notes || 'No notes yet.' }}</p><footer><span>Added {{ date(entry.created_at) }}<template v-if="updatedOnDifferentDay(entry)"> · Updated {{ date(entry.updated_at) }}</template></span><a class="apple-link" :href="appleMusicLink(entry).href" target="_blank" rel="noopener noreferrer" :aria-label="`${appleMusicLink(entry).search ? 'Search for' : 'Open'} ${entry.title} in Apple Music`">{{ appleMusicLink(entry).search ? 'Search Apple Music' : 'Apple Music' }} <Icon name="external" :size="15"/></a></footer></div></article></div>
+        <div v-if="entries.length" :class="['music-grid',{ 'music-list':layout==='list' }]" :aria-busy="loading"><article v-for="entry in entries" :key="entry.id" class="music-card"><button class="cover-button" :aria-label="`Edit ${entry.title}`" @click="openEditor(entry)"><Cover :url="entry.artwork_url" :title="entry.title" :artist="entry.artist"/><span class="cover-edit"><Icon name="edit" :size="16"/>Open journal entry</span></button><div class="card-copy"><div class="card-kind"><Icon :name="entry.kind==='album'?'disc':'note'" :size="13"/>{{ entry.kind }}<button v-if="entry.kind === 'album' && entry.id" type="button" class="icon-button album-heart"
+          :aria-label="`Heart ${entry.title}`" :aria-pressed="Boolean(entry.hearted)"
+          :disabled="pendingHearts.has(entry.id)" @click="toggleHeart(entry)">
+          <span aria-hidden="true">{{ entry.hearted ? '♥' : '♡' }}</span>
+        </button></div><button class="card-title" @click="openEditor(entry)">{{ entry.title }}</button><p class="artist">{{ entry.artist }}<span v-if="entry.genre"> · {{ entry.genre }}</span></p><p :class="['note-preview',{ 'no-note':!entry.notes }]">{{ entry.notes || 'No notes yet.' }}</p><footer><span>Added {{ date(entry.created_at) }}<template v-if="updatedOnDifferentDay(entry)"> · Updated {{ date(entry.updated_at) }}</template></span><a class="apple-link" :href="appleMusicLink(entry).href" target="_blank" rel="noopener noreferrer" :aria-label="`${appleMusicLink(entry).search ? 'Search for' : 'Open'} ${entry.title} in Apple Music`">{{ appleMusicLink(entry).search ? 'Search Apple Music' : 'Apple Music' }} <Icon name="external" :size="15"/></a></footer></div></article></div>
         <section v-else-if="!loading" class="empty-state"><div class="empty-disc"><Icon name="disc" :size="58"/></div><h2>{{ query || kind || genre ? 'No music found.' : 'Your library is empty.' }}</h2><p>{{ query || kind || genre ? 'Try another search or a different filter.' : 'Add an album or song, then keep a few words about what you heard.' }}</p><button v-if="query || kind || genre" class="secondary" @click="query='';kind='';genre=''">Clear filters</button><button v-else class="primary" @click="openEditor()"><Icon name="plus"/>Add your first record</button></section>
         <div v-if="total>60" class="pagination"><button class="secondary" :disabled="page===1" @click="page--">Previous</button><span>Page {{ page }} of {{ Math.ceil(total/60) }}</span><button class="secondary" :disabled="page*60>=total" @click="page++">Next</button></div>
         
       </div>
       <div v-else class="page-content settings-page"><section class="page-heading"><div><span class="eyebrow">ACCOUNT</span><h1>Settings<span class="heading-dot">.</span></h1><p>Your account, your shortcuts, your collection.</p></div></section><div class="settings-tabs"><button :class="{selected:settingsTab==='shortcuts'}" :aria-pressed="settingsTab==='shortcuts'" @click="settingsTab='shortcuts'"><Icon name="key" :size="18"/>Shortcuts</button><button :class="{selected:settingsTab==='data'}" :aria-pressed="settingsTab==='data'" @click="settingsTab='data'"><Icon name="download" :size="18"/>Your data</button><button v-if="user.role==='admin'" :class="{selected:settingsTab==='accounts'}" :aria-pressed="settingsTab==='accounts'" @click="settingsTab='accounts'"><Icon name="users" :size="18"/>Authorized accounts</button></div>
-        <section v-if="settingsTab==='shortcuts'" class="settings-panel"><h2>macOS Shortcuts</h2><p>Save the album playing in Music on your Mac with a personal Shortcut. Tokens can add music, but can’t read or edit your library.</p><form class="inline-form" @submit.prevent="createToken"><label>Token name<input v-model="tokenName" required maxlength="80" placeholder="My Mac"></label><button class="primary" :disabled="busy">Create token</button></form><div v-if="newToken" class="token-reveal"><strong>Copy your token now. It’s shown only once.</strong><code>{{ newToken }}</code><button class="secondary" @click="copy(newToken)">Copy token</button></div><div class="token-list"><div v-for="t in tokens" :key="t.id" class="token-row"><Icon name="key"/><div><strong>{{ t.name }}</strong><p>Created {{ date(t.created_at) }} · Last used {{ date(t.last_used_at) }}</p></div><button class="text-danger" :disabled="busy" @click="revokeToken(t)">Revoke</button></div><p v-if="!tokens.length" class="muted">No active tokens yet.</p></div><div class="shortcut-help"><h3>Set up your macOS Shortcut</h3><ol><li>Create a token above and keep it in your Mac’s Keychain using the setup instructions.</li><li>Download the capture script and follow the included Shortcut guide.</li><li>In Shortcuts, add a “Run Shell Script” action that runs the script. Pin the Shortcut to your menu bar.</li></ol><div class="button-row"><a class="button secondary" href="/capture-music.sh" download><Icon name="download" :size="16"/>Capture script</a><a class="button secondary" href="/SHORTCUT.md" target="_blank">Setup guide</a></div><label class="endpoint-label">Capture endpoint<code>{{ endpoint }}</code></label><p class="small muted">If you save the same album again, its existing notes stay intact.</p></div></section>
+        <section v-if="settingsTab==='shortcuts'" class="settings-panel"><h2>Share from Apple Music</h2>
+          <p>Open a shared album or song here to review it and add notes.</p>
+          <ol>
+            <li>In Shortcuts, create <strong>Share to Music Journal</strong>. Enable <strong>Show in Share Sheet</strong> and accept URLs.</li>
+            <li>Add <strong>URL Encode</strong> and use <strong>Shortcut Input</strong> as its value.</li>
+            <li>Add <strong>Open URLs</strong>. Enter <code style="overflow-wrap: anywhere">{{ sharePrefix }}</code> and insert the encoded result immediately after the equals sign.</li>
+          </ol>
+          <hr><h3>Capture music playing on your Mac</h3><p>Save the album playing in Music on your Mac with a personal Shortcut. Tokens can add music, but can’t read or edit your library.</p><form class="inline-form" @submit.prevent="createToken"><label>Token name<input v-model="tokenName" required maxlength="80" placeholder="My Mac"></label><button class="primary" :disabled="busy">Create token</button></form><div v-if="newToken" class="token-reveal"><strong>Copy your token now. It’s shown only once.</strong><code>{{ newToken }}</code><button class="secondary" @click="copy(newToken)">Copy token</button></div><div class="token-list"><div v-for="t in tokens" :key="t.id" class="token-row"><Icon name="key"/><div><strong>{{ t.name }}</strong><p>Created {{ date(t.created_at) }} · Last used {{ date(t.last_used_at) }}</p></div><button class="text-danger" :disabled="busy" @click="revokeToken(t)">Revoke</button></div><p v-if="!tokens.length" class="muted">No active tokens yet.</p></div><div class="shortcut-help"><h3>Set up your macOS Shortcut</h3><ol><li>Create a token above and keep it in your Mac’s Keychain using the setup instructions.</li><li>Download the capture script and follow the included Shortcut guide.</li><li>In Shortcuts, add a “Run Shell Script” action that runs the script. Pin the Shortcut to your menu bar.</li></ol><div class="button-row"><a class="button secondary" href="/capture-music.sh" download><Icon name="download" :size="16"/>Capture script</a><a class="button secondary" href="/SHORTCUT.md" target="_blank">Setup guide</a></div><label class="endpoint-label">Capture endpoint<code>{{ endpoint }}</code></label><p class="small muted">If you save the same album again, its existing notes stay intact.</p></div></section>
         <section v-if="settingsTab==='data'" class="settings-panel"><h2>Export your journal</h2><p>Download all your albums, songs, notes, artwork links, and original dates in a portable JSON file.</p><button class="primary" :disabled="busy" @click="exportData"><Icon name="download"/>Export my journal</button><hr><h3>Signed in as {{ user.email }}</h3><p>Your library is private to your account, including from other administrators in the app.</p><button class="secondary" :disabled="busy" @click="logout">Sign out</button></section>
         <section v-if="settingsTab==='accounts' && user.role==='admin'" class="settings-panel wide"><h2>Authorized accounts</h2><p>Authorize an email address to give someone their own private journal. Use the local account script to create a password or reset one.</p><form class="inline-form" @submit.prevent="addAccount"><label>Email<input v-model="invite.email" type="email" required placeholder="friend@example.com" maxlength="254"></label><label>Role<select v-model="invite.role"><option value="user">User</option><option value="admin">Administrator</option></select></label><button class="primary" :disabled="busy">Authorize account</button></form><div class="account-list"><div v-for="a in accounts" :key="a.id" class="account-row"><div class="avatar">{{ a.email[0].toUpperCase() }}</div><div class="account-identity"><strong>{{ a.email }} <span v-if="a.id===user.id" class="small muted">(you)</span></strong><span>{{ !a.enabled ? 'Disabled' : !a.has_password ? 'Password not set · use the account script' : a.last_login_at ? `Last login ${date(a.last_login_at)}` : 'Has not signed in yet' }}</span></div><select :value="a.role" :aria-label="`Role for ${a.email}`" :disabled="busy" @change="changeRole(a,$event)"><option value="user">User</option><option value="admin">Administrator</option></select><button :class="a.enabled?'text-danger':'secondary'" :disabled="busy" @click="changeAccount(a,{enabled:!a.enabled})">{{ a.enabled?'Disable':'Enable' }}</button></div></div><h3 class="audit-title">Recent account activity</h3><p v-if="!audit.length" class="muted">Account changes will appear here.</p><div v-for="event in audit" :key="event.id" class="audit-row"><span>{{ event.actor_email }} · {{ event.action }} · {{ event.target_email }}</span><time>{{ date(event.created_at) }}</time></div></section>
       </div>
