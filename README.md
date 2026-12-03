@@ -65,6 +65,16 @@ npm run test:browser   # browser workflows
 
 Browser tests require Playwright Chromium (`npx playwright install chromium`) or an installed Chrome (`PLAYWRIGHT_CHANNEL=chrome npm run test:browser`). Tests use isolated databases. The API tests run against SQLite by default; `TEST_WORKER_RUNTIME=miniflare npm test` runs them with Miniflare. Browser tests and Miniflare need permission to listen on local ports.
 
+## AI album discovery
+
+Open a saved album and choose **What should I listen to next?**. [DeepSeek Flash Latest](https://openrouter.ai/~deepseek/deepseek-flash-latest) suggests albums from the selected title and artist. Music Journal checks the suggestions against the Apple catalog and shows up to three matches. OpenRouter charges the rate of the model selected by that alias. Journal notes stay in D1.
+
+For local development, set `OPENROUTER_API_KEY` in the ignored `.dev.vars` file and restart the dev server. For production, set it as a Worker secret.
+
+```sh
+npx wrangler secret put OPENROUTER_API_KEY
+```
+
 ## Deploy to Cloudflare
 
 Deployment is optional. Running the app locally does not publish it. A deployed instance uses Cloudflare Workers for the application and D1 for data. Before deploying, create a D1 database with `npx wrangler d1 create music-journal` and choose the `workers.dev` address or custom domain for the app.

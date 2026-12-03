@@ -4,9 +4,10 @@ import { HTTPException } from 'hono/http-exception'
 import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
 import { albumMusicians, musicianAlbums } from './musicbrainz'
+import { suggestCatalogAlbums, RecommendationError } from './recommendations'
 
 type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number }
-type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; DEV_AUTH?: string }
+type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; OPENROUTER_API_KEY?: string; DEV_AUTH?: string }
 type Vars = { user: Account; tokenId?: string }
 const app = new Hono<{ Bindings: Env; Variables: Vars }>()
 const now = () => new Date().toISOString()
@@ -206,6 +207,27 @@ async function saveEntry(db: D1Database, user: string, data: EntryInput) {
   const result = await db.prepare('INSERT INTO entries (id,user_id,kind,title,artist,album,notes,artwork_url,music_url,catalog_id,genre,identity_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,identity_key) DO NOTHING RETURNING *').bind(entryId,user,data.kind,data.title,data.artist,data.album,data.notes,data.artwork_url,data.music_url,data.catalog_id,data.genre,key,stamp,stamp).first()
   return { entry: result || await db.prepare('SELECT * FROM entries WHERE user_id=? AND identity_key=?').bind(user,key).first(), created: Boolean(result) }
 }
+app.post('/api/entries/:id/recommendations', async c => {
+  const key = c.env.OPENROUTER_API_KEY
+  if (!key) return fail(503, 'AI recommendations need an OpenRouter API key configured on the server.')
+  const userId = c.get('user').id
+  const seed = await c.env.DB.prepare("SELECT title, artist FROM entries WHERE id=? AND user_id=? AND kind='album'")
+    .bind(c.req.param('id'), userId).first<{ title: string; artist: string }>()
+  if (!seed) return fail(404, 'Album not found.')
+  const saved = await c.env.DB.prepare("SELECT title, artist FROM entries WHERE user_id=? AND kind='album'")
+    .bind(userId).all<{ title: string; artist: string }>()
+  try {
+    const albums = await suggestCatalogAlbums(key, seed, saved.results, query => searchMusic(query, 'album'))
+    return c.json({ albums })
+  } catch (error) {
+    if (error instanceof RecommendationError) return fail(502, error.message)
+    if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) {
+      return fail(502, 'The OpenRouter request timed out. Try again.')
+    }
+    return fail(502, 'Could not complete the OpenRouter request. Try again later.')
+  }
+})
+
 app.get('/api/entries/:id/musicians', async c => {
   const entry = await c.env.DB.prepare("SELECT title, artist FROM entries WHERE id=? AND user_id=? AND kind='album'")
     .bind(c.req.param('id'), c.get('user').id).first<{ title: string; artist: string }>()
