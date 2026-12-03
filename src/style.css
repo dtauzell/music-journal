@@ -60,3 +60,19 @@
 .album-heart[aria-pressed="true"] {
   color: #a23450;
 }
+
+.search-sort {
+  flex-wrap: wrap;
+}
+
+.music-grid.small-covers {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  gap: 18px;
+}
+
+@media (max-width: 650px) {
+  .music-grid.small-covers {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 102px), 1fr));
+    column-gap: 12px;
+  }
+}

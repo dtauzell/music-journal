@@ -157,7 +157,8 @@ app.get('/api/entries', async c => {
     added: 'created_at DESC, id',
     added_oldest: 'created_at ASC, id',
     artist: 'artist COLLATE NOCASE, title COLLATE NOCASE, id',
-    title: 'title COLLATE NOCASE, id'
+    title: 'title COLLATE NOCASE, id',
+    genre: "NULLIF(TRIM(genre), '') COLLATE NOCASE ASC NULLS LAST, artist COLLATE NOCASE, title COLLATE NOCASE, id"
   }
   const conditions = ['user_id = ?']
   const parameters: string[] = [userId]
