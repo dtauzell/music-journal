@@ -1,0 +1,31 @@
+export type AppleResult = { primaryGenreName?: string; wrapperType?: string; collectionId: number; trackId?: number; trackName?: string; collectionName: string; artistName: string; artworkUrl100?: string; collectionViewUrl?: string; trackViewUrl?: string }
+
+export function appleEntry(r: AppleResult, kind: string) {
+  return ({ kind: kind === 'song' ? 'song' as const : 'album' as const, title: kind === 'song' ? r.trackName || r.collectionName : r.collectionName, artist:r.artistName, album: r.collectionName, artwork_url:r.artworkUrl100?.replace('100x100bb','600x600bb') || '', music_url: (kind === 'song' ? r.trackViewUrl : r.collectionViewUrl) || '', catalog_id:String(kind === 'song' ? r.trackId : r.collectionId), notes:'', genre:r.primaryGenreName || '' })
+}
+
+export function appleMusicReference(input: string) {
+  let url: URL
+  try { url = new URL(input) } catch { return null }
+  if (url.protocol !== 'https:' || url.hostname !== 'music.apple.com' || url.port || url.username || url.password) return null
+  const path = url.pathname.match(/^\/([a-z]{2})\/(album|song)\/(?:[^/]+\/)?(\d+)\/?$/i)
+  if (!path) return null
+  const track = url.searchParams.get('i')
+  if (track !== null && !/^\d+$/.test(track)) return null
+  return { country: path[1].toUpperCase(), kind: track || path[2].toLowerCase() === 'song' ? 'song' : 'album', id: track ?? path[3], url: url.href }
+}
+
+type AppleReference = NonNullable<ReturnType<typeof appleMusicReference>>
+
+export function appleLookupUrl(reference: AppleReference) {
+  const url = new URL('https://itunes.apple.com/lookup')
+  url.search = new URLSearchParams({ id: reference.id, country: reference.country }).toString()
+  return url
+}
+
+export function exactAppleEntry(reference: AppleReference, items: AppleResult[]) {
+  const result = items.find(item => reference.kind === 'song'
+    ? item.wrapperType === 'track' && String(item.trackId) === reference.id
+    : item.wrapperType === 'collection' && String(item.collectionId) === reference.id)
+  return result?.artistName && (reference.kind === 'song' ? result.trackName : result.collectionName) ? { ...appleEntry(result, reference.kind), music_url: reference.url } : null
+}
