@@ -1,4 +1,4 @@
-import { searchAppleMusicLink } from './apple-web-search'
+import { applePageArtwork, AppleWebSearchError, searchAppleMusicLink } from './apple-web-search'
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
@@ -8,7 +8,7 @@ import { albumMusicians, musicianAlbums } from './musicbrainz'
 import { suggestCatalogAlbums, RecommendationError } from './recommendations'
 
 type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number }
-type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; OPENROUTER_API_KEY?: string; DEV_AUTH?: string }
+type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; OPENROUTER_API_KEY?: string; DEV_APPLE_WEB_SEARCH_FIRST?: string; DEV_AUTH?: string }
 type Vars = { user: Account; tokenId?: string }
 const app = new Hono<{ Bindings: Env; Variables: Vars }>()
 const now = () => new Date().toISOString()
@@ -331,49 +331,67 @@ function appleMusicReference(input: string) {
   return { country: path[1].toUpperCase(), kind: track || path[2].toLowerCase() === 'song' ? 'song' : 'album', id: track ?? path[3], url: url.href }
 }
 
+async function lookupAppleMusic(reference: NonNullable<ReturnType<typeof appleMusicReference>>) {
+  const url = new URL('https://itunes.apple.com/lookup')
+  url.search = new URLSearchParams({ id: reference.id, country: reference.country }).toString()
+  const result = (await fetchAppleCatalog(url)).find(item => reference.kind === 'song'
+    ? item.wrapperType === 'track' && String(item.trackId) === reference.id
+    : item.wrapperType === 'collection' && String(item.collectionId) === reference.id)
+  return result ? { ...appleEntry(result, reference.kind), music_url: reference.url } : null
+}
+
 app.get('/api/search', async c => {
   const q = c.req.query('q')?.trim() || ''
   const link = appleMusicReference(q)
   if (q.length > 2048 || (!link && /^https?:\/\//i.test(q))) return fail(400, 'Paste an Apple Music album or song link.')
   if (!link && (q.length < 2 || q.length > 200)) return fail(400, 'Enter 2–200 characters to search')
+  const webLookup = async (link: NonNullable<ReturnType<typeof appleMusicReference>>, catalogWasBlocked = false) => {
+    const key = c.env.OPENROUTER_API_KEY
+    if (!key) {
+      return fail(502, 'OpenRouter web search is not configured. Choose Add manually to keep the link.')
+    }
+    const source = new URL(link.url)
+    const track = source.searchParams.get('i')
+    source.search = track ? new URLSearchParams({ i: track }).toString() : ''
+    source.hash = ''
+    try {
+      const metadata = await searchAppleMusicLink(key, {
+        country: link.country, kind: link.kind, id: link.id, url: source.href
+      }, url => {
+        const citation = appleMusicReference(url)
+        return citation?.id === link.id && citation.kind === link.kind
+      })
+      if (!metadata) return fail(502, 'Web search could not verify the album or song. Choose Add manually to keep the link.')
+      let artwork = await applePageArtwork(source)
+      if (!artwork && !catalogWasBlocked) {
+        const catalog = await lookupAppleMusic(link).catch(() => null)
+        artwork = catalog?.artwork_url ?? ''
+      }
+      const entry = entrySchema.parse({
+        ...metadata, kind: link.kind, catalog_id: link.id, music_url: link.url, artwork_url: artwork
+      })
+      return c.json({ results: [entry] })
+    } catch (searchError) {
+      if (searchError instanceof HTTPException) throw searchError
+      let status = 'OpenRouter web search could not complete'
+      if (searchError instanceof Error) {
+        if (['TimeoutError', 'AbortError'].includes(searchError.name)) status = 'OpenRouter web search timed out'
+        else if (searchError instanceof AppleWebSearchError) status = searchError.message
+        else if (searchError instanceof SyntaxError || searchError instanceof z.ZodError) status = 'OpenRouter returned an unexpected web search response'
+      }
+      console.warn('Apple Music web lookup failed', { status })
+      return fail(502, status + '. Choose Add manually to keep the link.')
+    }
+  }
+  if (link && c.env.DEV_APPLE_WEB_SEARCH_FIRST === 'true' && devAllowed(c.env, c.req.url)) {
+    return webLookup(link)
+  }
   try {
     if (!link) return c.json({ results: await searchMusic(q, c.req.query('kind') || 'album') })
-    const url = new URL('https://itunes.apple.com/lookup')
-    url.search = new URLSearchParams({ id: link.id, country: link.country }).toString()
-    const result = (await fetchAppleCatalog(url)).find(item => link.kind === 'song'
-      ? item.wrapperType === 'track' && String(item.trackId) === link.id
-      : item.wrapperType === 'collection' && String(item.collectionId) === link.id)
-    const entry = result && appleEntry(result, link.kind)
-    return c.json({ results: entry ? [{ ...entry, music_url: link.url }] : [] })
+    const entry = await lookupAppleMusic(link)
+    return c.json({ results: entry ? [entry] : [] })
   } catch (error) {
-    if (link && error instanceof AppleCatalogError && error.upstreamStatus === 403) {
-      const key = c.env.OPENROUTER_API_KEY
-      if (!key) {
-        return fail(502, 'Apple returned HTTP 403 and OpenRouter web search is not configured. Choose Add manually to keep the link.')
-      }
-      const source = new URL(link.url)
-      const track = source.searchParams.get('i')
-      source.search = track ? new URLSearchParams({ i: track }).toString() : ''
-      source.hash = ''
-      try {
-        const metadata = await searchAppleMusicLink(key, {
-          country: link.country, kind: link.kind, id: link.id, url: source.href
-        }, url => {
-          const citation = appleMusicReference(url)
-          return citation?.id === link.id && citation.kind === link.kind
-        })
-        if (!metadata) return fail(502, 'Web search could not verify the album or song. Choose Add manually to keep the link.')
-        const entry = entrySchema.parse({
-          ...metadata, kind: link.kind, catalog_id: link.id, music_url: link.url
-        })
-        return c.json({ results: [entry] })
-      } catch (searchError) {
-        if (searchError instanceof HTTPException) throw searchError
-        const status = searchError instanceof Error && /^OpenRouter web search returned HTTP \d+$/.test(searchError.message)
-          ? searchError.message : 'OpenRouter web search could not complete'
-        return fail(502, status + '. Choose Add manually to keep the link.')
-      }
-    }
+    if (link && error instanceof AppleCatalogError && error.upstreamStatus === 403) return webLookup(link, true)
     if (error instanceof AppleCatalogError) {
       console.warn('Apple catalog request failed', { operation: link ? 'lookup' : 'search', message: error.message })
       return fail(502, error.message)
