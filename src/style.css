@@ -76,3 +76,17 @@
     column-gap: 12px;
   }
 }
+
+.year-section {
+  border-bottom: 1px solid var(--line);
+}
+
+.year-section > summary {
+  cursor: pointer;
+  padding: 14px 0;
+  font-weight: 600;
+}
+
+.year-section > .music-grid {
+  padding-bottom: 18px;
+}

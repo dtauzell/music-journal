@@ -12,6 +12,55 @@ type Token = { id:string; name:string; created_at:string; last_used_at:string|nu
 type Audit = { id:string; actor_email:string; target_email:string; action:string; created_at:string }
 const user = ref<User|null>(null), booting = ref(true), config = reactive({devAuth:false,passwordAuthConfigured:false})
 const view = ref('library'), entries = ref<Entry[]>([]), total = ref(0), stats = reactive({total:0,albums:0,songs:0,with_notes:0})
+const albumPicks = ref<(Entry & { genre_group: string })[]>([])
+const loadingPicks = ref(false)
+const picksError = ref('')
+let picksVersion = 0
+
+async function pickAlbums() {
+  view.value = 'picks'
+  const version = ++picksVersion
+  loadingPicks.value = true
+  picksError.value = ''
+  try {
+    const result = await api<{ entries: typeof albumPicks.value }>('/api/album-picks')
+    if (version === picksVersion) albumPicks.value = result.entries
+  } catch (cause) {
+    if (version === picksVersion) picksError.value = (cause as Error).message
+  } finally {
+    if (version === picksVersion) loadingPicks.value = false
+  }
+}
+
+const yearAlbums = ref<(Entry & { year: string | null })[]>([])
+const loadingYears = ref(false)
+const yearsError = ref('')
+let yearsVersion = 0
+const albumsByYear = computed(() => {
+  const years = new Map<string, Entry[]>()
+  for (const album of yearAlbums.value) {
+    const year = album.year ?? 'Unknown year'
+    if (!years.has(year)) years.set(year, [])
+    years.get(year)!.push(album)
+  }
+  return [...years]
+})
+
+async function openYears() {
+  view.value = 'years'
+  const version = ++yearsVersion
+  loadingYears.value = true
+  yearsError.value = ''
+  try {
+    const result = await api<{ entries: typeof yearAlbums.value }>('/api/year-in-music')
+    if (version === yearsVersion) yearAlbums.value = result.entries
+  } catch (cause) {
+    if (version === yearsVersion) yearsError.value = (cause as Error).message
+  } finally {
+    if (version === yearsVersion) loadingYears.value = false
+  }
+}
+
 const heartedOnly = ref(false)
 const query = ref(''), kind = ref(''), genre = ref(''), genres = ref<string[]>([]), sort = ref('updated'), page = ref(1), layout = ref('grid'), loading = ref(false)
 const artworkSize = ref(localStorage.getItem('journal-artwork-size') === 'large' ? 'large' : 'small')
@@ -56,7 +105,7 @@ async function restoreDraft() {
     }
   } catch { sessionStorage.removeItem('journal-draft') }
 }
-function clearPrivateState() { metadataNeeded=true; requestVersion++; searchVersion++; Object.assign(stats,{total:0,albums:0,songs:0,with_notes:0}); query.value=''; heartedOnly.value=false; kind.value=''; genre.value=''; genres.value=[]; page.value=1; user.value=null; entries.value=[]; accounts.value=[]; tokens.value=[]; audit.value=[]; newToken.value=''; Object.assign(draft,fresh()); dialog.value?.close() }
+function clearPrivateState() { yearsVersion++; yearAlbums.value=[]; loadingYears.value=false; yearsError.value=''; picksVersion++; albumPicks.value=[]; loadingPicks.value=false; picksError.value=''; metadataNeeded=true; requestVersion++; searchVersion++; Object.assign(stats,{total:0,albums:0,songs:0,with_notes:0}); query.value=''; heartedOnly.value=false; kind.value=''; genre.value=''; genres.value=[]; page.value=1; user.value=null; entries.value=[]; accounts.value=[]; tokens.value=[]; audit.value=[]; newToken.value=''; Object.assign(draft,fresh()); dialog.value?.close() }
 async function api<T = any>(path:string, options:RequestInit = {}):Promise<T> {
   const response = await fetch(path,{...options,headers:{'Content-Type':'application/json',...(user.value ? {'X-Journal-User':user.value.id} : {}),...options.headers}})
   const data = await response.json()
@@ -174,14 +223,14 @@ function addManually() {
 }
 async function save() {
   if(busy.value) return; busy.value=true; modalError.value=''
-  try { const result=await api(draft.id?`/api/entries/${draft.id}`:'/api/entries',{method:draft.id?'PUT':'POST',body:JSON.stringify(draft)}); metadataNeeded=true; sessionStorage.removeItem('journal-draft'); dialog.value?.close(); notice.value=mode.value==='edit'?'Your changes are saved.':result.created?'Added to your journal.':'Already in your journal. Your original notes are unchanged.'; await loadLibrary() }
+  try { const result=await api(draft.id?`/api/entries/${draft.id}`:'/api/entries',{method:draft.id?'PUT':'POST',body:JSON.stringify(draft)}); metadataNeeded=true; sessionStorage.removeItem('journal-draft'); dialog.value?.close(); notice.value=mode.value==='edit'?'Your changes are saved.':result.created?'Added to your journal.':'Already in your journal. Your original notes are unchanged.'; await loadLibrary(); if (view.value === 'years') await openYears() }
   catch(e) { modalError.value=(e as Error).message }
   finally { busy.value=false }
 }
 async function remove() {
   if(!confirm(`Delete “${draft.title}” and its notes? This cannot be undone.`)) return
   busy.value=true; modalError.value=''
-  try { await api(`/api/entries/${draft.id}`,{method:'DELETE'}); metadataNeeded=true; dialog.value?.close(); notice.value='Entry deleted.'; await loadLibrary() } catch(e) { modalError.value=(e as Error).message } finally { busy.value=false }
+  try { await api(`/api/entries/${draft.id}`,{method:'DELETE'}); metadataNeeded=true; dialog.value?.close(); notice.value='Entry deleted.'; await loadLibrary(); if (view.value === 'years') await openYears() } catch(e) { modalError.value=(e as Error).message } finally { busy.value=false }
 }
 async function openSettings() { view.value='settings'; newToken.value=''; await perform(loadSettings) }
 async function loadSettings() {
@@ -208,13 +257,13 @@ function exportData() { window.location.assign('/api/export') }
   </div>
   <div v-else class="app-layout">
     <aside class="sidebar"><a href="#" class="brand" @click.prevent="view='library'"><img src="/icon.svg" alt="" width="35" height="35"><span>music journal<span class="brand-dot">.</span></span></a><p class="nav-label">YOUR SPACE</p><nav aria-label="Main navigation"><button :class="{active:view==='library'}" @click="view='library'"><Icon name="library"/>My library<span class="nav-count">{{ stats.total }}</span></button><button :class="{active:view==='settings'}" @click="openSettings"><Icon name="settings"/>Settings</button></nav><div v-if="genres.length" class="genre-sidebar"><p class="nav-label">GENRES</p><nav aria-label="Filter by genre"><button :class="{active:view==='library' && !genre}" :aria-pressed="view==='library' && !genre" @click="view='library';genre='';kind='';query=''">All genres</button><button v-for="g in genres" :key="g" :class="{active:view==='library' && genre===g}" :aria-pressed="view==='library' && genre===g" @click="view='library';genre=g;kind='';query=''">{{ g }}</button></nav></div><div class="profile"><div class="avatar">{{ user.email.charAt(0).toUpperCase() }}</div><div><strong>{{ user.email.split('@')[0] }}</strong><span>{{ user.role==='admin'?'Administrator':'Personal journal' }}</span></div><button class="icon-button" aria-label="Sign out" :disabled="busy" @click="logout"><Icon name="logout" :size="18"/></button></div></aside>
-    <main class="main"><header class="topbar"><div><span class="muted">Your space</span><span class="slash">/</span>{{ view==='library'?'My library':'Settings' }}</div><span class="private-label"><Icon name="lock" :size="14"/> Private journal</span></header>
+    <main class="main"><header class="topbar"><div><span class="muted">Your space</span><span class="slash">/</span>{{ view==='library'?'My library':view==='picks'?'Pick one for me':view==='years'?'Year in Music':'Settings' }}</div><span class="private-label"><Icon name="lock" :size="14"/> Private journal</span></header>
       <div v-if="!online" class="alert error" role="status">You’re offline. Reconnect to load or save your journal.</div>
       <div v-if="error" class="alert error" role="alert">{{ error }}<button class="icon-button" aria-label="Dismiss error" @click="error=''"><Icon name="close" :size="16"/></button></div>
       <div v-if="notice" class="alert success" role="status"><Icon name="check" :size="18"/>{{ notice }}<button class="icon-button" aria-label="Dismiss notification" @click="notice=''"><Icon name="close" :size="16"/></button></div>
       <div v-if="view==='library'" class="page-content library-page">
         <section class="library-toolbar" aria-label="Library controls"><div class="library-actions"><div class="filter-tabs"><button :class="{selected:kind===''}" :aria-pressed="kind===''" @click="kind=''">All music <span>{{ stats.total }}</span></button><button :class="{selected:kind==='album'}" :aria-pressed="kind==='album'" @click="kind='album'">Albums <span>{{ stats.albums || 0 }}</span></button><button :class="{selected:kind==='song'}" :aria-pressed="kind==='song'" @click="kind='song';heartedOnly=false">Songs <span>{{ stats.songs || 0 }}</span></button><button type="button" :class="{selected:heartedOnly}"
-          :aria-pressed="heartedOnly" @click="heartedOnly = !heartedOnly; if (heartedOnly && kind === 'song') kind = ''"><span aria-hidden="true">♥</span> Hearted</button></div><button class="primary add-music-button" @click="openEditor()"><Icon name="plus" :size="17"/>Add music</button></div><div class="search-sort"><label class="search-field"><Icon name="search" :size="18"/><input v-model="query" aria-label="Search your library" placeholder="Search music or notes…" maxlength="200"><button v-if="query" class="icon-button" aria-label="Clear search" @click="query=''"><Icon name="close" :size="16"/></button></label><select v-model="genre" aria-label="Filter by genre"><option value="">All genres</option><option v-for="g in genres" :key="g" :value="g">{{ g }}</option></select><select v-model="sort" aria-label="Sort library"><option value="updated">Updated: newest first</option><option value="updated_oldest">Updated: oldest first</option><option value="added">Added: newest first</option><option value="added_oldest">Added: oldest first</option><option value="artist">Artist A–Z</option><option value="title">Title A–Z</option><option value="genre">Genre A–Z</option></select><select v-if="layout==='grid'" v-model="artworkSize" aria-label="Artwork size"><option value="small">Small covers</option><option value="large">Large covers</option></select><div class="view-toggle"><button class="icon-button" :class="{selected:layout==='grid'}" :aria-pressed="layout==='grid'" aria-label="Grid view" @click="layout='grid'"><Icon name="grid" :size="17"/></button><button class="icon-button" :class="{selected:layout==='list'}" :aria-pressed="layout==='list'" aria-label="List view" @click="layout='list'"><Icon name="list" :size="19"/></button></div></div></section>
+          :aria-pressed="heartedOnly" @click="heartedOnly = !heartedOnly; if (heartedOnly && kind === 'song') kind = ''"><span aria-hidden="true">♥</span> Hearted</button></div><button class="primary add-music-button" @click="openEditor()"><Icon name="plus" :size="17"/>Add music</button><button class="secondary" @click="pickAlbums">Pick one for me</button><button class="secondary" @click="openYears">Year in Music</button></div><div class="search-sort"><label class="search-field"><Icon name="search" :size="18"/><input v-model="query" aria-label="Search your library" placeholder="Search music or notes…" maxlength="200"><button v-if="query" class="icon-button" aria-label="Clear search" @click="query=''"><Icon name="close" :size="16"/></button></label><select v-model="genre" aria-label="Filter by genre"><option value="">All genres</option><option v-for="g in genres" :key="g" :value="g">{{ g }}</option></select><select v-model="sort" aria-label="Sort library"><option value="updated">Updated: newest first</option><option value="updated_oldest">Updated: oldest first</option><option value="added">Added: newest first</option><option value="added_oldest">Added: oldest first</option><option value="artist">Artist A–Z</option><option value="title">Title A–Z</option><option value="genre">Genre A–Z</option></select><select v-if="layout==='grid'" v-model="artworkSize" aria-label="Artwork size"><option value="small">Small covers</option><option value="large">Large covers</option></select><div class="view-toggle"><button class="icon-button" :class="{selected:layout==='grid'}" :aria-pressed="layout==='grid'" aria-label="Grid view" @click="layout='grid'"><Icon name="grid" :size="17"/></button><button class="icon-button" :class="{selected:layout==='list'}" :aria-pressed="layout==='list'" aria-label="List view" @click="layout='list'"><Icon name="list" :size="19"/></button></div></div></section>
         <div class="results-label"><span>{{ loading ? 'Loading your music…' : `${total} ${total===1?'entry':'entries'}` }}</span><span v-if="stats.with_notes">{{ stats.with_notes }} with notes</span></div>
         <div v-if="entries.length" :class="['music-grid',{ 'music-list':layout==='list', 'small-covers':layout==='grid' && artworkSize==='small' }]" :aria-busy="loading"><article v-for="entry in entries" :key="entry.id" class="music-card"><button class="cover-button" :aria-label="`Edit ${entry.title}`" @click="openEditor(entry)"><Cover :url="entry.artwork_url" :title="entry.title" :artist="entry.artist"/><span class="cover-edit"><Icon name="edit" :size="16"/>Open journal entry</span></button><div class="card-copy"><div class="card-kind"><Icon :name="entry.kind==='album'?'disc':'note'" :size="13"/>{{ entry.kind }}<button v-if="entry.kind === 'album' && entry.id" type="button" class="icon-button album-heart"
           :aria-label="`Heart ${entry.title}`" :aria-pressed="Boolean(entry.hearted)"
@@ -225,6 +274,55 @@ function exportData() { window.location.assign('/api/export') }
         <div v-if="total>60" class="pagination"><button class="secondary" :disabled="page===1" @click="page--">Previous</button><span>Page {{ page }} of {{ Math.ceil(total/60) }}</span><button class="secondary" :disabled="page*60>=total" @click="page++">Next</button></div>
         
       </div>
+      <section v-else-if="view==='years'" class="page-content">
+        <header class="page-heading">
+          <h1>Year in Music</h1>
+          <button class="secondary" @click="view='library'">Back to library</button>
+        </header>
+        <p v-if="loadingYears" role="status">Loading albums…</p>
+        <div v-else-if="yearsError">
+          <p role="alert">{{ yearsError }}</p>
+          <button class="secondary" @click="openYears">Retry</button>
+        </div>
+        <p v-else-if="!albumsByYear.length">Add an album to your library to get started.</p>
+        <details v-for="[year, albums] in albumsByYear" v-show="!yearsError" :key="year" class="year-section">
+          <summary>{{ year }} <span class="muted">· {{ albums.length }} {{ albums.length === 1 ? 'album' : 'albums' }}</span></summary>
+          <div :class="['music-grid', { 'small-covers': artworkSize === 'small' }]">
+            <article v-for="entry in albums" :key="entry.id" class="music-card">
+              <button class="cover-button" :aria-label="`Open ${entry.title}`" @click="openEditor(entry)">
+                <Cover :url="entry.artwork_url" :title="entry.title" :artist="entry.artist"/>
+              </button>
+              <button class="card-title" @click="openEditor(entry)">{{ entry.title }}</button>
+              <p class="artist">{{ entry.artist }} · {{ entry.genre || 'Uncategorized' }}</p>
+            </article>
+          </div>
+        </details>
+      </section>
+      <section v-else-if="view==='picks'" class="page-content">
+        <header class="page-heading">
+          <h1>Pick one for me</h1>
+          <div class="inline-form">
+            <button class="secondary" @click="view='library'">Back to library</button>
+            <button class="primary" :disabled="loadingPicks" @click="pickAlbums">Pick again</button>
+          </div>
+        </header>
+        <p v-if="loadingPicks" role="status">Picking albums…</p>
+        <p v-else-if="picksError" role="alert">{{ picksError }}</p>
+        <p v-else-if="!albumPicks.length">Add an album to your library to get started.</p>
+        <div v-else :class="['music-grid', { 'small-covers': artworkSize === 'small' }]">
+          <article v-for="entry in albumPicks" :key="entry.id" class="music-card">
+            <h2 class="eyebrow">{{ entry.genre_group }}</h2>
+            <button class="cover-button" :aria-label="`Open ${entry.title}`" @click="openEditor(entry)">
+              <Cover :url="entry.artwork_url" :title="entry.title" :artist="entry.artist"/>
+            </button>
+            <button class="card-title" @click="openEditor(entry)">{{ entry.title }}</button>
+            <p class="artist">{{ entry.artist }}</p>
+            <a class="apple-link" :href="appleMusicLink(entry).href" target="_blank" rel="noopener noreferrer">
+              {{ appleMusicLink(entry).search ? 'Search Apple Music' : 'Apple Music' }} <Icon name="external" :size="15"/>
+            </a>
+          </article>
+        </div>
+      </section>
       <div v-else class="page-content settings-page"><section class="page-heading"><div><span class="eyebrow">ACCOUNT</span><h1>Settings<span class="heading-dot">.</span></h1><p>Your account, your shortcuts, your collection.</p></div></section><div class="settings-tabs"><button :class="{selected:settingsTab==='shortcuts'}" :aria-pressed="settingsTab==='shortcuts'" @click="settingsTab='shortcuts'"><Icon name="key" :size="18"/>Shortcuts</button><button :class="{selected:settingsTab==='data'}" :aria-pressed="settingsTab==='data'" @click="settingsTab='data'"><Icon name="download" :size="18"/>Your data</button><button v-if="user.role==='admin'" :class="{selected:settingsTab==='accounts'}" :aria-pressed="settingsTab==='accounts'" @click="settingsTab='accounts'"><Icon name="users" :size="18"/>Authorized accounts</button></div>
         <section v-if="settingsTab==='shortcuts'" class="settings-panel"><h2>Share from Apple Music</h2>
           <p>Open a shared album or song here to review it and add notes.</p>

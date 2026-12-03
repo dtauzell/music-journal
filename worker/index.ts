@@ -145,6 +145,47 @@ const safeUrl = z.string().max(2048).default('').refine(v => !v || (() => { try 
 const entrySchema = z.object({ kind: z.enum(['album','song']).default('album'), title: z.string().trim().min(1).max(300), artist: z.string().trim().min(1).max(300), album: z.string().trim().max(300).default(''), notes: z.string().max(50000).default(''), genre: z.string().trim().max(100).default(''), artwork_url: safeUrl, music_url: safeUrl, catalog_id: z.string().max(100).default('') })
 type EntryInput = z.infer<typeof entrySchema>
 export function identity(e: EntryInput) { return JSON.stringify([e.kind, e.artist.normalize('NFKC').trim().toLowerCase(), e.title.normalize('NFKC').trim().toLowerCase(), e.kind === 'song' ? e.album.normalize('NFKC').trim().toLowerCase() : '']) }
+app.get('/api/year-in-music', async c => {
+  const { results } = await c.env.DB.prepare(`
+    SELECT *, strftime('%Y', created_at) AS year
+    FROM entries WHERE user_id = ? AND kind = 'album'
+    ORDER BY year DESC, NULLIF(TRIM(genre), '') COLLATE NOCASE ASC NULLS LAST,
+             artist COLLATE NOCASE, title COLLATE NOCASE, id
+  `).bind(c.get('user').id).all()
+  return c.json({ entries: results })
+})
+
+app.get('/api/album-picks', async c => {
+  const { results } = await c.env.DB.prepare(`
+    WITH albums AS (
+      SELECT entries.*, CASE
+        WHEN lower(trim(genre)) LIKE '%classical%' THEN 'Classical'
+        WHEN lower(trim(genre)) LIKE '%jazz%' OR lower(trim(genre)) = 'bebop' THEN 'Jazz'
+        WHEN lower(trim(genre)) LIKE '%rock%' OR lower(trim(genre)) LIKE '%metal%'
+          OR lower(trim(genre)) LIKE '%blues%' OR lower(trim(genre)) = 'alternative'
+          THEN 'Rock / Metal / Blues'
+        WHEN lower(trim(genre)) LIKE '%pop%' THEN 'Pop'
+        WHEN lower(trim(genre)) LIKE '%country%' OR lower(trim(genre)) = 'americana' THEN 'Country'
+        WHEN lower(trim(genre)) LIKE '%folk%' THEN 'Folk'
+        WHEN lower(trim(genre)) LIKE '%hip hop%' OR lower(trim(genre)) LIKE '%hip-hop%'
+          OR lower(trim(genre)) = 'rap' THEN 'Hip-Hop / Rap'
+        WHEN lower(trim(genre)) LIKE '%r&b%' OR lower(trim(genre)) LIKE '%soul%' THEN 'R&B / Soul'
+        WHEN lower(trim(genre)) LIKE '%electronic%'
+          OR lower(trim(genre)) IN ('house', 'techno', 'ambient', 'dance') THEN 'Electronic'
+        ELSE coalesce(nullif(trim(genre), ''), 'Uncategorized')
+      END AS genre_group
+      FROM entries WHERE user_id = ? AND kind = 'album'
+    ), ranked AS (
+      SELECT albums.*, row_number() OVER (PARTITION BY genre_group COLLATE NOCASE ORDER BY random()) AS pick
+      FROM albums
+    )
+    SELECT id, kind, title, artist, album, notes, genre, artwork_url, music_url,
+           catalog_id, hearted, created_at, updated_at, genre_group
+    FROM ranked WHERE pick = 1 ORDER BY genre_group COLLATE NOCASE
+  `).bind(c.get('user').id).all()
+  return c.json({ entries: results })
+})
+
 app.get('/api/entries', async c => {
   const page = Math.max(1, Math.min(100000, Math.floor(Number(c.req.query('page')) || 1)))
   const userId = c.get('user').id
