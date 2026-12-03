@@ -279,13 +279,36 @@ app.get('/api/export', async c => {
 })
 
 type AppleResult = { primaryGenreName?: string; wrapperType?: string; collectionId: number; trackId?: number; trackName?: string; collectionName: string; artistName: string; artworkUrl100?: string; collectionViewUrl?: string; trackViewUrl?: string }
+class AppleCatalogError extends Error {}
+
+async function fetchAppleCatalog(url: URL): Promise<AppleResult[]> {
+  let response: Response
+  try {
+    response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000)
+    })
+  } catch (error) {
+    if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) {
+      throw new AppleCatalogError('Apple’s catalog took too long to respond. Try again.')
+    }
+    throw new AppleCatalogError('The journal server could not connect to Apple’s catalog. Try again.')
+  }
+  if (!response.ok) {
+    const hint = response.status === 429 ? 'Apple is rate limiting lookups. Try again later.' : 'Try again or add the entry manually.'
+    throw new AppleCatalogError(`Apple’s catalog returned HTTP ${response.status}. ${hint}`)
+  }
+  const body = await response.json().catch(() => null) as { results?: AppleResult[] } | null
+  if (!Array.isArray(body?.results)) {
+    throw new AppleCatalogError('Apple’s catalog returned an unexpected response. Try again or add the entry manually.')
+  }
+  return body.results
+}
+
 async function searchMusic(q: string, kind: string): Promise<EntryInput[]> {
   const url = new URL('https://itunes.apple.com/search')
   url.search = new URLSearchParams({ term: q, entity: kind === 'song' ? 'song' : 'album', media:'music', country:'US', limit:'20' }).toString()
-  const r = await fetch(url, { signal: AbortSignal.timeout(8000) })
-  if (!r.ok) fail(502, 'Music search is unavailable. You can still add music manually.')
-  const body = await r.json() as { results: AppleResult[] }
-  return body.results.map(result => appleEntry(result, kind))
+  return (await fetchAppleCatalog(url)).map(result => appleEntry(result, kind))
 }
 
 function appleEntry(r: AppleResult, kind: string): EntryInput {
@@ -312,15 +335,16 @@ app.get('/api/search', async c => {
     if (!link) return c.json({ results: await searchMusic(q, c.req.query('kind') || 'album') })
     const url = new URL('https://itunes.apple.com/lookup')
     url.search = new URLSearchParams({ id: link.id, country: link.country }).toString()
-    const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
-    if (!response.ok) throw new Error('Apple lookup failed')
-    const body = await response.json() as { results: AppleResult[] }
-    const result = body.results.find(item => link.kind === 'song'
+    const result = (await fetchAppleCatalog(url)).find(item => link.kind === 'song'
       ? item.wrapperType === 'track' && String(item.trackId) === link.id
       : item.wrapperType === 'collection' && String(item.collectionId) === link.id)
     const entry = result && appleEntry(result, link.kind)
     return c.json({ results: entry ? [{ ...entry, music_url: link.url }] : [] })
-  } catch {
+  } catch (error) {
+    if (error instanceof AppleCatalogError) {
+      console.warn('Apple catalog request failed', { operation: link ? 'lookup' : 'search', message: error.message })
+      return fail(502, error.message)
+    }
     return fail(502, 'Music search is unavailable. You can still add music manually.')
   }
 })
