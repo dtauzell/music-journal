@@ -170,6 +170,7 @@ app.get('/api/entries', async c => {
     conditions.push('genre = ? COLLATE NOCASE')
     parameters.push(genre)
   }
+  if (c.req.query('hearted') === '1') conditions.push("kind = 'album' AND hearted = 1")
   const where = conditions.join(' AND ')
   const requestedSort = c.req.query('sort') || 'updated'
   const order = Object.hasOwn(sorts, requestedSort) ? sorts[requestedSort] : sorts.updated
