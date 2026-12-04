@@ -29,3 +29,9 @@ export function exactAppleEntry(reference: AppleReference, items: AppleResult[])
     : item.wrapperType === 'collection' && String(item.collectionId) === reference.id)
   return result?.artistName && (reference.kind === 'song' ? result.trackName : result.collectionName) ? { ...appleEntry(result, reference.kind), music_url: reference.url } : null
 }
+
+export function appleSearchUrl(q: string, kind: string) {
+  const url = new URL('https://itunes.apple.com/search')
+  url.search = new URLSearchParams({ term: q, entity: kind === 'song' ? 'song' : 'album', media:'music', country:'US', limit:'20' }).toString()
+  return url
+}

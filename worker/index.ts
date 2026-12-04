@@ -1,4 +1,4 @@
-import { appleEntry, appleLookupUrl, appleMusicReference, exactAppleEntry, type AppleResult } from '../shared/apple-catalog'
+import { appleEntry, appleSearchUrl, appleLookupUrl, appleMusicReference, exactAppleEntry, type AppleResult } from '../shared/apple-catalog'
 import { AppleWebSearchError, searchAppleMusicLink } from './apple-web-search'
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
@@ -353,9 +353,7 @@ async function fetchAppleCatalog(url: URL): Promise<AppleResult[]> {
 }
 
 async function searchMusic(q: string, kind: string): Promise<EntryInput[]> {
-  const url = new URL('https://itunes.apple.com/search')
-  url.search = new URLSearchParams({ term: q, entity: kind === 'song' ? 'song' : 'album', media:'music', country:'US', limit:'20' }).toString()
-  return (await fetchAppleCatalog(url)).map(result => appleEntry(result, kind))
+  return (await fetchAppleCatalog(appleSearchUrl(q, kind))).map(result => appleEntry(result, kind))
 }
 
 async function lookupAppleMusic(reference: NonNullable<ReturnType<typeof appleMusicReference>>) {
