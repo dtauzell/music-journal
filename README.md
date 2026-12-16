@@ -105,6 +105,38 @@ Cloudflare Workers Free allows 10 ms of CPU time per request, while password has
 
 Do not set `DEV_AUTH` in production. Review Cloudflare [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) and [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) for current service constraints. If using a custom domain, configure it for the Worker and set `APP_ORIGIN` to its HTTPS origin.
 
+## Back up and restore the database
+
+Download the D1 database as a restorable SQL dump containing the schema and data:
+
+```sh
+# Production database
+npm run backup -- --remote
+
+# Local development database
+npm run backup -- --local
+
+# Custom location
+npm run backup -- --remote --output /path/to/music-journal.sql
+```
+
+By default, backups are written to `~/Music/MusicJournalBackups/` as `music-journal-<local|remote>-<UTC timestamp>.sql`, with mode `0600`. Remote backups need `npx wrangler login` or a `CLOUDFLARE_API_TOKEN` that can read D1. Cloudflare may make a remote database unavailable for queries while an export runs, so schedule backups for a quiet period.
+
+The dump includes the schema, every row, account password hashes, and session/capture token hashes. Store it securely, and keep `AUTH_PEPPER` backed up separately; it is not in the database or dump.
+
+To replace a database with a backup created by `npm run backup`:
+
+```sh
+npm run restore -- --remote ~/Music/MusicJournalBackups/music-journal-remote-TIMESTAMP.sql
+
+# Local development database
+npm run restore -- --local ~/Music/MusicJournalBackups/music-journal-local-TIMESTAMP.sql
+```
+
+The restore replaces the target's schema and data in one atomic import; if Wrangler rejects the file, the target is unchanged. If the target already has tables, the script first saves it to `~/Music/MusicJournalBackups/music-journal-<local|remote>-pre-restore-<UTC timestamp>.sql` (mode `0600`). In an interactive terminal it asks you to type `restore`; pass `--yes` for non-interactive use.
+
+Restoring an older backup also restores its migration history; apply any newer migrations afterward. Password hashes in the backup only work with the same `AUTH_PEPPER` that was configured when the backup was created.
+
 ## Privacy and access
 
 - Notes, entries, tokens, and sessions are scoped to the signed-in account.

@@ -144,6 +144,7 @@ watch([query,kind,genre,heartedOnly,sort],()=>{ page.value=1 })
 watch([query,kind,genre,heartedOnly,sort,page],()=>{ clearTimeout(searchTimer); searchTimer=setTimeout(loadLibrary,200) })
 async function refreshSession() { user.value=await api<User>('/api/me'); await loadLibrary(); await restoreDraft(); await openSharedMusic() }
 onMounted(async()=>{
+  window.addEventListener('hashchange', () => void openSharedMusic())
   window.addEventListener('online',()=>online.value=true); window.addEventListener('offline',()=>online.value=false)
   window.addEventListener('beforeunload',e=>{ if(dialog.value?.open && dirty.value) e.preventDefault() })
   try { Object.assign(config,await api('/api/config')); await refreshSession() } catch(e) { if((e as Error).message!=='Please sign in to continue') error.value=(e as Error).message } finally { booting.value=false }
@@ -206,7 +207,17 @@ async function findMusic(useWebSearch = false) {
   finally { if(version===searchVersion) searching.value=false }
 }
 async function openSharedMusic() {
-  const link = new URLSearchParams(location.hash.slice(1)).get('appleMusic')
+  const params = new URLSearchParams(location.hash.slice(1))
+  const link = params.get('appleMusic')
+  const title = params.get('nowPlaying')?.trim().slice(0, 300)
+  const artist = params.get('artist')?.trim().slice(0, 300)
+  if (title && artist && user.value && !dialog.value?.open) {
+    view.value = 'library'
+    await openEditor()
+    choose({ ...fresh(), title, artist, album: title })
+    history.replaceState(history.state, '', location.pathname + location.search)
+    return
+  }
   if (!link || !user.value || dialog.value?.open) return
   view.value = 'library'
   await openEditor()

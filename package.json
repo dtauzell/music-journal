@@ -9,6 +9,8 @@
     "db:local": "wrangler d1 migrations apply music-journal --local",
     "setup:local": "node scripts/setup-local.mjs",
     "users": "node scripts/manage-user.mjs",
+    "backup": "node scripts/backup-db.mjs",
+    "restore": "node scripts/restore-db.mjs",
     "typecheck": "vue-tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "build": "npm run typecheck && vite build",
     "test": "esbuild worker/index.ts --bundle --format=esm --platform=browser --outfile=.test/worker.js && vitest run",
