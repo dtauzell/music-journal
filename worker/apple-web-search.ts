@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { logOpenRouterCall, openRouterCost, openRouterModel } from './openrouter-log'
 
 const metadataSchema = z.object({
   title: z.string().trim().min(1).max(300),
@@ -43,15 +44,21 @@ function coverUrl(metadata: z.infer<typeof metadataSchema> | undefined): string 
 
 export async function searchAppleMusicLink(
   key: string,
+  db: D1Database,
+  userId: string,
   reference: { country: string; kind: string; id: string; url: string },
   matchesCitation: (url: string) => boolean
 ) {
-  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+  const requestedModel = '~deepseek/deepseek-flash-latest', requestedAt = new Date().toISOString()
+  let response: Response
+  try { response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
-      model: '~deepseek/deepseek-flash-latest',
+      model: requestedModel,
+      provider: { zdr: true },
+      usage: { include: true },
       max_tokens: 700,
       reasoning: { enabled: false },
       tools: [{
@@ -66,11 +73,33 @@ export async function searchAppleMusicLink(
         { role: 'user', content: JSON.stringify(reference) }
       ]
     })
-  })
-  if (!response.ok) throw new AppleWebSearchError(`OpenRouter web search returned HTTP ${response.status}`)
-  const parsed = responseSchema.safeParse(await response.json())
+  }) } catch (error) {
+    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, error: error instanceof Error ? error.message : 'Request failed' })
+    throw error
+  }
+  if (!response.ok) {
+    const error = `HTTP ${response.status}: ${(await response.text()).slice(0, 1600)}`
+    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, error })
+    throw new AppleWebSearchError(`OpenRouter web search returned HTTP ${response.status}`)
+  }
+  let body: unknown
+  try { body = await response.json() as unknown }
+  catch (error) {
+    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, error: `Invalid JSON response: ${error instanceof Error ? error.message : 'parse failed'}` })
+    throw new AppleWebSearchError('OpenRouter returned an invalid web search response')
+  }
+  const parsed = responseSchema.safeParse(body)
   const choice = parsed.success ? parsed.data.choices[0] : undefined
-  if (!choice) throw new AppleWebSearchError('OpenRouter did not return a web search completion')
+  if (!choice) {
+    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, model: openRouterModel(body, requestedModel), cost: openRouterCost(body), result: JSON.stringify(body), error: 'OpenRouter did not return a web search completion' })
+    throw new AppleWebSearchError('OpenRouter did not return a web search completion')
+  }
+  let logged = false
+  const logResult = (result: string, error = '') => {
+    if (logged) return
+    logged = true
+    return logOpenRouterCall({ db, userId, requestedAt, requestedModel, model: openRouterModel(body, requestedModel), cost: openRouterCost(body), result, error })
+  }
   const { message } = choice
   const content = message.content ?? ''
   const json = content.match(/\{[\s\S]*\}/)?.[0]
@@ -93,22 +122,25 @@ export async function searchAppleMusicLink(
     const parts = pageTitle?.match(/^(.+?)\s+[-–—]\s+(Album|Single|EP|Song) by (.+?)\s+[-–—]\s+Apple Music$/i)
     if (parts && (parts[2].toLowerCase() === 'song') === (reference.kind === 'song')) {
       const fromTitle = metadataSchema.safeParse({ title: parts[1], artist: parts[3] })
-      if (fromTitle.success) return { ...fromTitle.data, album: '', artwork_url: coverUrl(metadata) }
+      if (fromTitle.success) { await logResult(content); return { ...fromTitle.data, album: '', artwork_url: coverUrl(metadata) } }
     }
     if (!metadata) continue
     const { title, artist, album } = metadata
     const evidence = normalize([citation.data.title, citation.data.content].filter(Boolean).join(' '))
     if (evidence.includes(normalize(title)) && evidence.includes(normalize(artist))) {
+      await logResult(content)
       return { title, artist, album: album && evidence.includes(normalize(album)) ? album : '', artwork_url: coverUrl(metadata) }
     }
   }
-  if (choice.finish_reason === 'length') throw new AppleWebSearchError('OpenRouter cut off its web search response')
+  if (choice.finish_reason === 'length') { await logResult(content, 'OpenRouter cut off its web search response'); throw new AppleWebSearchError('OpenRouter cut off its web search response') }
   // Web Fetch may supply page contents to the model without a search citation.
   if (!matched && metadata?.source_url && matchesCitation(metadata.source_url)) {
     const { title, artist, album } = metadata
+    await logResult(content)
     return { title, artist, album: album ?? '', artwork_url: coverUrl(metadata) }
   }
-  if (!citations.length) throw new AppleWebSearchError('OpenRouter returned no web search citations')
-  if (!matched) throw new AppleWebSearchError('Web search did not cite the exact Apple Music album or song')
+  if (!citations.length) { await logResult(content, 'OpenRouter returned no web search citations'); throw new AppleWebSearchError('OpenRouter returned no web search citations') }
+  if (!matched) { await logResult(content, 'Web search did not cite the exact Apple Music album or song'); throw new AppleWebSearchError('Web search did not cite the exact Apple Music album or song') }
+  await logResult(content)
   return null
 }

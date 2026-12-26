@@ -7,9 +7,10 @@ import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
 import { albumMusicians, musicianAlbums } from './musicbrainz'
 import { suggestCatalogAlbums, RecommendationError } from './recommendations'
+import { logOpenRouterCall, openRouterCost, openRouterModel } from './openrouter-log'
 
 type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number }
-type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; OPENROUTER_API_KEY?: string; DEV_APPLE_WEB_SEARCH_FIRST?: string; DEV_AUTH?: string }
+type Env = { DB: D1Database; ASSETS: Fetcher; APP_ORIGIN: string; AUTH_PEPPER?: string; OPENROUTER_API_KEY?: string; OPENROUTER_VISION_MODEL?: string; OPENROUTER_VISION_FALLBACK_MODEL?: string; DISCOGS_TOKEN?: string; DEV_APPLE_WEB_SEARCH_FIRST?: string; DEV_AUTH?: string }
 type Vars = { user: Account; tokenId?: string }
 const app = new Hono<{ Bindings: Env; Variables: Vars }>()
 const now = () => new Date().toISOString()
@@ -18,7 +19,15 @@ const random = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), b =>
 export const hash = async (s: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))), b => b.toString(16).padStart(2, '0')).join('')
 const fail = (status: 400 | 401 | 403 | 404 | 409 | 502 | 503, message: string): never => { throw new HTTPException(status, { message }) }
 function devAllowed(env: Env, url: string) {
-  return env.DEV_AUTH === 'true' && ['127.0.0.1', 'localhost'].includes(new URL(url).hostname) && ['127.0.0.1', 'localhost'].includes(new URL(env.APP_ORIGIN).hostname)
+  if (env.DEV_AUTH !== 'true') return false
+  const requestHost = new URL(url).hostname, appHost = new URL(env.APP_ORIGIN).hostname
+  const loopback = (host:string) => ['127.0.0.1','localhost'].includes(host)
+  const privateHost = (host:string) => {
+    const octets=host.split('.').map(Number)
+    return octets.length===4 && octets.every(n=>Number.isInteger(n)&&n>=0&&n<=255) &&
+      (octets[0]===10 || octets[0]===192&&octets[1]===168 || octets[0]===172&&octets[1]>=16&&octets[1]<=31)
+  }
+  return loopback(requestHost)&&loopback(appHost) || requestHost===appHost&&privateHost(appHost)
 }
 const secure = (env: Env) => new URL(env.APP_ORIGIN).protocol === 'https:'
 const sessionCookie = (env: Env) => secure(env) ? '__Host-mj_session' : 'mj_session'
@@ -45,7 +54,7 @@ app.use('*', async (c, next) => {
   c.header('Referrer-Policy', 'no-referrer')
   if (c.req.path.startsWith('/api/') || c.req.path.startsWith('/auth/')) c.header('Cache-Control', 'no-store')
 })
-app.use('*', bodyLimit({ maxSize: 80_000, onError: c => c.json({ error: 'Request too large' }, 413) }))
+app.use('*', async (c, next) => bodyLimit({ maxSize: c.req.path === '/api/records/identify' ? 3_000_000 : 80_000, onError: c => c.json({ error: 'Request too large' }, 413) })(c, next))
 app.use('*', async (c, next) => {
   if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
     // Bearer authentication is only supported by capture. Cookie writes require exact origin.
@@ -57,7 +66,7 @@ app.use('*', async (c, next) => {
       if (!allowed && origin && devAllowed(c.env, c.req.url)) {
         try {
           const supplied = new URL(origin), app = new URL(c.env.APP_ORIGIN), request = new URL(c.req.url)
-          const local = (host: string) => ['localhost', '127.0.0.1'].includes(host)
+          const local = (host: string) => ['localhost', '127.0.0.1'].includes(host) || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)
           allowed = supplied.origin === origin && supplied.protocol === 'http:' && local(supplied.hostname) &&
             ((app.protocol === 'http:' && supplied.port === app.port) || (request.protocol === 'http:' && supplied.port === request.port))
         } catch { /* Invalid origins are rejected. */ }
@@ -140,6 +149,144 @@ app.use('/api/*', async (c, next) => {
   await next()
 })
 app.get('/api/me', c => { const u = c.get('user'); return c.json({ id: u.id, email: u.email, role: u.role }) })
+app.get('/api/openrouter/calls', async c => {
+  const { results } = await c.env.DB.prepare('SELECT id,requested_at,model,requested_model,cost,result,error FROM openrouter_calls WHERE user_id=? ORDER BY requested_at DESC LIMIT 100').bind(c.get('user').id).all()
+  return c.json({ calls: results })
+})
+
+const recordSchema = z.object({
+  artist: z.string().trim().min(1).max(300), title: z.string().trim().min(1).max(300),
+  label: z.string().trim().max(300).default(''), catalog_number: z.string().trim().max(100).default(''),
+  barcode: z.string().trim().max(32).default(''), year: z.number().int().min(1800).max(2200).nullable().default(null),
+  country: z.string().trim().max(100).default(''), format: z.string().trim().max(100).default('Vinyl'),
+  cover_url: z.string().max(2048).default('').refine(v => !v || /^https:\/\//i.test(v), 'Use an HTTPS cover URL'),
+  media_condition: z.string().trim().max(100).default(''), sleeve_condition: z.string().trim().max(100).default(''), notes: z.string().max(50000).default(''),
+  discogs_id: z.number().int().positive().nullable().default(null)
+})
+function prioritizeUsPressings<T extends {country:string}>(items:T[]) { return [...items].sort((a,b)=>Number(b.country==='US')-Number(a.country==='US')) }
+app.get('/api/records', async c => {
+  const q = (c.req.query('q') || '').trim().slice(0, 200)
+  const rows = await c.env.DB.prepare(`SELECT * FROM records WHERE user_id=? AND (?='' OR artist LIKE ? OR title LIKE ? OR label LIKE ? OR catalog_number LIKE ?) ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, added_at DESC`)
+    .bind(c.get('user').id, q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`).all()
+  return c.json({ records: rows.results })
+})
+app.post('/api/records', async c => {
+  const data = recordSchema.parse(await c.req.json()), stamp = now(), recordId = id(), userId = c.get('user').id
+  const record = await c.env.DB.prepare('INSERT INTO records (id,user_id,discogs_id,artist,title,label,catalog_number,barcode,year,country,format,cover_url,media_condition,sleeve_condition,notes,added_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
+    .bind(recordId,userId,data.discogs_id,data.artist,data.title,data.label,data.catalog_number,data.barcode,data.year,data.country,data.format,data.cover_url,data.media_condition,data.sleeve_condition,data.notes,stamp,stamp).first()
+  return c.json({ record }, 201)
+})
+app.put('/api/records/:id', async c => {
+  const data = recordSchema.parse(await c.req.json())
+  const record = await c.env.DB.prepare('UPDATE records SET discogs_id=?,artist=?,title=?,label=?,catalog_number=?,barcode=?,year=?,country=?,format=?,cover_url=?,media_condition=?,sleeve_condition=?,notes=?,updated_at=? WHERE id=? AND user_id=? RETURNING *')
+    .bind(data.discogs_id,data.artist,data.title,data.label,data.catalog_number,data.barcode,data.year,data.country,data.format,data.cover_url,data.media_condition,data.sleeve_condition,data.notes,now(),c.req.param('id'),c.get('user').id).first()
+  if (!record) fail(404, 'Record not found')
+  return c.json({ record })
+})
+app.delete('/api/records/:id', async c => {
+  const record = await c.env.DB.prepare('DELETE FROM records WHERE id=? AND user_id=? RETURNING id').bind(c.req.param('id'),c.get('user').id).first()
+  if (!record) fail(404, 'Record not found')
+  return c.json({ ok: true })
+})
+app.get('/api/records/search', async c => {
+  const query = (c.req.query('q') || '').trim()
+  if (query.length < 2 || query.length > 200) return fail(400, 'Enter 2–200 characters to search Discogs.')
+  const token = c.env.DISCOGS_TOKEN
+  if (!token) return fail(503, 'Discogs search is not configured. Add DISCOGS_TOKEN as a Worker secret.')
+  const url = new URL('https://api.discogs.com/database/search')
+  url.search = new URLSearchParams({ q: query, type: 'release', format: 'Vinyl', per_page: '50', page: '1' }).toString()
+  try {
+    const response = await fetch(url, { headers: { Authorization: `Discogs token=${token}`, 'User-Agent': 'MusicJournal/1.0 (personal collection app)', Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) })
+    if (response.status === 429) return fail(503, 'Discogs is rate limiting requests. Wait a moment and try again.')
+    if (!response.ok) return fail(502, 'Discogs search is unavailable. You can still add a record manually.')
+    const body = await response.json() as { results?: Array<{ id?:number; title?:string; year?:number|string; country?:string; label?:string[]; catno?:string; format?:string[]; thumb?:string; resource_url?:string }> }
+    const results = (body.results || []).filter(r => Number.isInteger(r.id) && r.title).slice(0,50).map(r => {
+      const parts = (r.title || '').split(' - ')
+      return { discogs_id:r.id!, artist:parts.length > 1 ? parts.shift()!.trim() : '', title:parts.join(' - ').trim() || r.title!, year:Number(r.year) || null, country:r.country || '', label:(r.label || []).join(', '), catalog_number:r.catno || '', format:(r.format || []).join(', ') || 'Vinyl', cover_url:r.thumb && /^https:\/\//.test(r.thumb) ? r.thumb : '', discogs_url:`https://www.discogs.com/release/${r.id}` }
+    })
+    return c.json({ results:prioritizeUsPressings(results).slice(0,20) })
+  } catch (error) {
+    if (error instanceof HTTPException) throw error
+    return fail(502, 'Discogs search timed out or could not complete. Try again or add the record manually.')
+  }
+})
+app.get('/api/records/barcode', async c => {
+  const barcode = (c.req.query('barcode') || '').trim()
+  if (!/^\d{8,14}$/.test(barcode)) return fail(400, 'Barcode must contain 8–14 digits.')
+  const token = c.env.DISCOGS_TOKEN
+  if (!token) return fail(503, 'Discogs search is not configured. Add DISCOGS_TOKEN as a Worker secret.')
+  const lookup = async (code:string) => {
+    const url = new URL('https://api.discogs.com/database/search')
+    url.search = new URLSearchParams({ barcode:code, type:'release', format:'Vinyl', per_page:'50', page:'1' }).toString()
+    const response=await fetch(url,{headers:{Authorization:`Discogs token=${token}`,'User-Agent':'MusicJournal/1.0 (personal collection app)',Accept:'application/json'},signal:AbortSignal.timeout(10_000)})
+    if(response.status===429) return fail(503,'Discogs is rate limiting requests. Wait a moment and try again.')
+    if(!response.ok) return fail(502,'Discogs barcode lookup is unavailable. You can search manually.')
+    return await response.json() as {results?:Array<{id?:number;title?:string;year?:number|string;country?:string;label?:string[];catno?:string;format?:string[];thumb?:string}>}
+  }
+  try {
+    let body=await lookup(barcode)
+    if(!body.results?.length) { const alternate=barcode.length===12?`0${barcode}`:barcode.startsWith('0')?barcode.slice(1):''; if(alternate) body=await lookup(alternate) }
+    const results=(body.results||[]).filter(r=>Number.isInteger(r.id)&&r.title).slice(0,50).map(r=>{const parts=(r.title||'').split(' - ');return {discogs_id:r.id!,artist:parts.length>1?parts.shift()!.trim():'',title:parts.join(' - ').trim()||r.title!,year:Number(r.year)||null,country:r.country||'',label:(r.label||[]).join(', '),catalog_number:r.catno||'',barcode,format:(r.format||[]).join(', ')||'Vinyl',cover_url:r.thumb&&/^https:\/\//.test(r.thumb)?r.thumb:'',discogs_url:`https://www.discogs.com/release/${r.id}`}})
+    return c.json({results:prioritizeUsPressings(results).slice(0,20)})
+  } catch(error) { if(error instanceof HTTPException) throw error; return fail(502,'Discogs barcode lookup timed out or could not complete. Search manually instead.') }
+})
+app.post('/api/records/identify', async c => {
+  const key=c.env.OPENROUTER_API_KEY
+  if(!key) return fail(503,'Photo identification needs an OpenRouter API key configured on the server.')
+  const data=z.object({image:z.string().max(2_800_000),mime_type:z.enum(['image/jpeg','image/png','image/webp'])}).parse(await c.req.json())
+  if(!data.image.startsWith('data:'+data.mime_type+';base64,')) return fail(400,'The photo data did not match its image type.')
+  const model=c.env.OPENROUTER_VISION_MODEL||'z-ai/glm-5.3-flash:tee'
+  const fallbackModel=c.env.OPENROUTER_VISION_FALLBACK_MODEL||'~openai/gpt-luna-latest'
+  const identifiedSchema=z.object({artist:z.string().nullable(),title:z.string().nullable(),label:z.string().nullable(),catalog_number:z.string().nullable()})
+  let identified:z.infer<typeof identifiedSchema>|undefined, finalStatus:number|undefined
+  try {
+    for(const activeModel of [...new Set([model,fallbackModel])]) {
+      const requestedAt=now()
+      try {
+        const response=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json','HTTP-Referer':c.env.APP_ORIGIN,'X-Title':'Music Journal'},body:JSON.stringify({model:activeModel,provider:{zdr:true},usage:{include:true},temperature:0,max_tokens:300,messages:[{role:'user',content:[{type:'text',text:'Read this vinyl record cover, spine, or center label. Return only a JSON object with string or null fields artist, title, label, catalog_number. Copy visible text exactly. Do not guess any unreadable field; use null.'},{type:'image_url',image_url:{url:data.image}}]}]}),signal:AbortSignal.timeout(25_000)})
+        if(!response.ok) {
+          finalStatus=response.status
+          const responseError=(await response.text()).slice(0,1600)
+          await logOpenRouterCall({db:c.env.DB,userId:c.get('user').id,requestedAt,requestedModel:activeModel,error:`HTTP ${response.status}: ${responseError}`})
+          console.warn('OpenRouter record photo model failed', { status:response.status, model:activeModel })
+          if(response.status===401||response.status===403||response.status===402) break
+          continue
+        }
+        let body:{choices?:Array<{message?:{content?:string|Array<{type?:string;text?:string}>}}>}
+        try { body=await response.json() as typeof body }
+        catch(error) { await logOpenRouterCall({db:c.env.DB,userId:c.get('user').id,requestedAt,requestedModel:activeModel,error:`Invalid JSON response: ${error instanceof Error?error.message:'parse failed'}`});throw error }
+        const content=body.choices?.[0]?.message?.content
+        const text=typeof content==='string'?content:Array.isArray(content)?content.map(part=>part.text||'').join(' '):''
+        const jsonText=text.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim()
+        try { identified=identifiedSchema.parse(JSON.parse(jsonText)) }
+        catch(error) { await logOpenRouterCall({db:c.env.DB,userId:c.get('user').id,requestedAt,requestedModel:activeModel,model:openRouterModel(body,activeModel),cost:openRouterCost(body),result:text,error:error instanceof Error?error.message:'Invalid structured response'});throw error }
+        await logOpenRouterCall({db:c.env.DB,userId:c.get('user').id,requestedAt,requestedModel:activeModel,model:openRouterModel(body,activeModel),cost:openRouterCost(body),result:text})
+        if(activeModel!==model) console.info('OpenRouter record photo identification used fallback model', { model:activeModel })
+        break
+      } catch(error) {
+        if(!(error instanceof z.ZodError)&&!(error instanceof SyntaxError)) await logOpenRouterCall({db:c.env.DB,userId:c.get('user').id,requestedAt,requestedModel:activeModel,error:error instanceof Error?error.message:'Request failed'})
+        console.warn('OpenRouter record photo model did not return usable metadata', { model:activeModel, reason:error instanceof Error?error.name:'unknown' })
+      }
+    }
+    if(!identified) {
+      if(finalStatus===401||finalStatus===403) return fail(502,'OpenRouter rejected the API key. Check OPENROUTER_API_KEY in .dev.vars and restart the dev server.')
+      if(finalStatus===402) return fail(502,'OpenRouter needs available credits for photo identification.')
+      if(finalStatus===429) return fail(502,'Both OpenRouter vision models are rate limited. Wait a moment and try again.')
+      if(finalStatus===404) return fail(502,`Neither OpenRouter vision model could run (last tried “${fallbackModel}”). Check the configured model IDs.`)
+      return fail(502,'OpenRouter vision models could not identify this photo. Search manually or add the record by hand.')
+    }
+    const searchTerms=[identified.catalog_number,identified.artist,identified.title].filter((v):v is string=>Boolean(v?.trim())).join(' ').slice(0,200)
+    if(searchTerms.length<2) return c.json({identified,results:[]})
+    if(!c.env.DISCOGS_TOKEN) return c.json({identified,results:[]})
+    const url=new URL('https://api.discogs.com/database/search');url.search=new URLSearchParams({q:searchTerms,type:'release',format:'Vinyl',per_page:'50',page:'1'}).toString()
+    const discogs=await fetch(url,{headers:{Authorization:`Discogs token=${c.env.DISCOGS_TOKEN}`,'User-Agent':'MusicJournal/1.0 (personal collection app)',Accept:'application/json'},signal:AbortSignal.timeout(10_000)})
+    if(discogs.status===429) return fail(503,'Discogs is rate limiting requests. The photo was read; search the text manually in a moment.')
+    if(!discogs.ok) return c.json({identified,results:[]})
+    const catalog=await discogs.json() as {results?:Array<{id?:number;title?:string;year?:number|string;country?:string;label?:string[];catno?:string;format?:string[];thumb?:string}>}
+    const results=(catalog.results||[]).filter(r=>Number.isInteger(r.id)&&r.title).slice(0,50).map(r=>{const parts=(r.title||'').split(' - ');return {discogs_id:r.id!,artist:parts.length>1?parts.shift()!.trim():'',title:parts.join(' - ').trim()||r.title!,year:Number(r.year)||null,country:r.country||'',label:(r.label||[]).join(', '),catalog_number:r.catno||'',barcode:'',format:(r.format||[]).join(', ')||'Vinyl',cover_url:r.thumb&&/^https:\/\//.test(r.thumb)?r.thumb:'',discogs_url:`https://www.discogs.com/release/${r.id}`}})
+    return c.json({identified,results:prioritizeUsPressings(results).slice(0,20)})
+  } catch(error) { if(error instanceof HTTPException) throw error; return fail(502,'Photo identification could not complete. Search manually or add the record by hand.') }
+})
 
 const safeUrl = z.string().max(2048).default('').refine(v => !v || (() => { try { const u = new URL(v); return u.protocol === 'https:' && !u.username && !u.password } catch { return false } })(), 'Use an HTTPS URL')
 const entrySchema = z.object({ kind: z.enum(['album','song']).default('album'), title: z.string().trim().min(1).max(300), artist: z.string().trim().min(1).max(300), album: z.string().trim().max(300).default(''), notes: z.string().max(50000).default(''), genre: z.string().trim().max(100).default(''), artwork_url: safeUrl, music_url: safeUrl, catalog_id: z.string().max(100).default('') })
@@ -261,7 +408,7 @@ app.post('/api/entries/:id/recommendations', async c => {
   const saved = await c.env.DB.prepare("SELECT title, artist FROM entries WHERE user_id=? AND kind='album'")
     .bind(userId).all<{ title: string; artist: string }>()
   try {
-    const albums = await suggestCatalogAlbums(key, seed, saved.results, query => searchMusic(query, 'album'))
+    const albums = await suggestCatalogAlbums(key, seed, saved.results, c.env.DB, userId, query => searchMusic(query, 'album'))
     return c.json({ albums })
   } catch (error) {
     if (error instanceof RecommendationError) return fail(502, error.message)
@@ -375,7 +522,7 @@ app.get('/api/search', async c => {
     source.search = track ? new URLSearchParams({ i: track }).toString() : ''
     source.hash = ''
     try {
-      const metadata = await searchAppleMusicLink(key, {
+      const metadata = await searchAppleMusicLink(key, c.env.DB, c.get('user').id, {
         country: link.country, kind: link.kind, id: link.id, url: source.href
       }, url => {
         const citation = appleMusicReference(url)

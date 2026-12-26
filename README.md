@@ -25,6 +25,8 @@ Requires Node.js 22.12 or newer and npm.
 
 Then open **http://127.0.0.1:5173**. The local setup creates an ignored `.dev.vars` file with local-only sign-in and a random password pepper, applies database migrations, and starts the frontend and API. Your local entries are stored in Wrangler's local D1 database under `.wrangler/`. Use `127.0.0.1` consistently rather than switching to `localhost`.
 
+To open the local app from a phone on the same Wi-Fi, start it with `./run-dev.sh --lan`. The script binds the frontend and API to the network, chooses this computer's private IPv4 address as the local app origin, and prints the address to open on your phone. Stop it with **Ctrl+C**. Your computer's firewall must allow ports 5173 and 8787. LAN mode is for a trusted local network; do not use it on public Wi-Fi.
+
 Local development has an **Open local journal** shortcut. To create an account and try password sign-in locally, run this in another terminal:
 
 ```sh

@@ -21,6 +21,29 @@ beforeAll(async()=>{
 })
 afterAll(async()=>{await mf?.dispose()})
 describe('private journal API',()=>{
+  it('lists OpenRouter activity only for the signed-in account',async()=>{
+    await db.prepare('INSERT INTO openrouter_calls(id,user_id,requested_at,model,requested_model,cost,result,error) VALUES(?,?,?,?,?,?,?,?)').bind('call-alice','alice','2026-12-25T10:00:00.000Z','deepseek/model','~deepseek/model',0.001,'{"ok":true}','').run()
+    await db.prepare('INSERT INTO openrouter_calls(id,user_id,requested_at,model,requested_model,cost,result,error) VALUES(?,?,?,?,?,?,?,?)').bind('call-bob','bob','2026-12-25T11:00:00.000Z','vision/model','vision/model',null,'','HTTP 404').run()
+    const alice=await (await call('/api/openrouter/calls','GET',undefined,'alice-session')).json() as any
+    const bob=await (await call('/api/openrouter/calls','GET',undefined,'bob-session')).json() as any
+    expect(alice.calls.map((row:any)=>row.id)).toEqual(['call-alice'])
+    expect(alice.calls[0]).toMatchObject({model:'deepseek/model',cost:0.001,result:'{"ok":true}',error:''})
+    expect(bob.calls.map((row:any)=>row.id)).toEqual(['call-bob'])
+  })
+  it('stores, lists, edits, and deletes records only for their owner',async()=>{
+    const payload={artist:'Nina Simone',title:'Pastel Blues',label:'Philips',catalog_number:'PHS 600-187',barcode:'0077771234567',year:1965,country:'US',format:'Vinyl',cover_url:'https://example.com/pastel.jpg',media_condition:'VG+',sleeve_condition:'VG',notes:'First copy'}
+    const created=await call('/api/records','POST',payload,'alice-session');expect(created.status).toBe(201);const {record}=await created.json() as any
+    expect((await (await call('/api/records','GET',undefined,'alice-session')).json() as any).records).toHaveLength(1)
+    for(const who of ['bob-session','admin-session']){expect((await (await call('/api/records','GET',undefined,who)).json() as any).records).toHaveLength(0);expect((await call(`/api/records/${record.id}`,'PUT',{...payload,notes:'not yours'},who)).status).toBe(404);expect((await call(`/api/records/${record.id}`,'DELETE',undefined,who)).status).toBe(404)}
+    const edited=await (await call(`/api/records/${record.id}`,'PUT',{...payload,notes:'Second listen'},'alice-session')).json() as any;expect(edited.record.notes).toBe('Second listen')
+    expect((await call(`/api/records/${record.id}`,'DELETE',undefined,'alice-session')).status).toBe(200)
+    expect((await (await call('/api/records','GET',undefined,'alice-session')).json() as any).records).toHaveLength(0)
+  })
+  it('validates record fields and reports provider setup when Discogs is not configured',async()=>{
+    expect((await call('/api/records','POST',{artist:'',title:'Missing artist'},'alice-session')).status).toBe(400)
+    expect((await call('/api/records/search?q=Kind%20of%20Blue','GET',undefined,'alice-session')).status).toBe(503)
+    expect((await call('/api/records/barcode?barcode=123','GET',undefined,'alice-session')).status).toBe(400)
+  })
   it('requires authentication and has a non-authenticated config endpoint',async()=>{
     expect((await call('/api/entries','GET',undefined,'')).status).toBe(401)
     expect((await call('/api/config','GET',undefined,'')).status).toBe(200)
