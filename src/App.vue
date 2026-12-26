@@ -4,7 +4,6 @@ import { appleEntry, appleSearchUrl, type AppleResult, appleLookupUrl, appleMusi
 import Icon from './Icon.vue'
 import Cover from './Cover.vue'
 import MusicDiscovery from './MusicDiscovery.vue'
-import { BrowserMultiFormatReader, BarcodeFormat } from '@zxing/browser'
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader'
 prepareZXingModule({overrides:{locateFile:(path,prefix)=>path.endsWith('.wasm')?'/wasm/zxing_reader.wasm':prefix+path}})
 const deployTag = import.meta.env.VITE_DEPLOY_TAG
@@ -36,16 +35,38 @@ async function pickAlbums() {
 }
 
 const yearAlbums = ref<(Entry & { year: string | null })[]>([])
-type RecordItem = { id:string; artist:string; title:string; label:string; catalog_number:string; barcode:string; year:number|null; country:string; format:string; cover_url:string; media_condition:string; sleeve_condition:string; notes:string; added_at:string }
+type RecordItem = { id:string; discogs_id:number|null; artist:string; title:string; label:string; catalog_number:string; barcode:string; year:number|null; country:string; format:string; cover_url:string; media_condition:string; sleeve_condition:string; notes:string; added_at:string }
 const records = ref<RecordItem[]>([]), recordQuery = ref(''), recordError = ref(''), recordBusy = ref(false)
+const recordSort=ref<'artist'|'title'|'year'|'added'>('artist'), recordLayout=ref<'grid'|'list'>('grid')
+const confirmingRecordId=ref<string|null>(null), sessionAdded=ref(0)
+let recordSearchTimer:ReturnType<typeof setTimeout>|undefined
+const ownedDiscogsIds=computed(()=>new Set(records.value.map(record=>record.discogs_id).filter((id):id is number=>typeof id==='number')))
+const sortedRecords=computed(()=>{
+  const list=[...records.value], collator=new Intl.Collator(undefined,{sensitivity:'base',numeric:true})
+  if(recordSort.value==='title') list.sort((a,b)=>collator.compare(a.title,b.title)||collator.compare(a.artist,b.artist))
+  else if(recordSort.value==='year') list.sort((a,b)=>(b.year??0)-(a.year??0)||collator.compare(a.title,b.title))
+  else if(recordSort.value==='added') list.sort((a,b)=>(b.added_at||'').localeCompare(a.added_at||''))
+  else list.sort((a,b)=>collator.compare(a.artist,b.artist)||collator.compare(a.title,b.title))
+  return list
+})
+function recordSubtitle(record:RecordItem) { return [record.label,record.catalog_number,record.country,record.format].filter(Boolean).join(' · ') }
+function recordConditionLine(record:RecordItem) { return [record.media_condition&&`Media ${record.media_condition}`,record.sleeve_condition&&`Sleeve ${record.sleeve_condition}`,record.notes].filter(Boolean).join(' · ') }
+function queueRecordSearch() { clearTimeout(recordSearchTimer); recordSearchTimer=setTimeout(()=>void loadRecords(),250) }
 type DiscogsCandidate = Omit<RecordItem,'id'|'barcode'|'media_condition'|'sleeve_condition'|'notes'|'added_at'> & {discogs_id:number;discogs_url:string;barcode?:string}
 const discogsQuery=ref(''), discogsResults=ref<DiscogsCandidate[]>([]), discogsBusy=ref(false), discogsMessage=ref('')
-const discogsResultsEl=ref<HTMLElement>()
+type PhotoView = 'label'|'spine'|'cover'
+type IdentifyStep = 'start'|'capture'|'review'|'match'
 const photoBusy=ref(false), photoMessage=ref(''), photoProgress=ref(''), photoInput=ref<HTMLInputElement>()
+const identifyStep=ref<IdentifyStep>('start')
+const photoMode=ref<PhotoView>('label'), photoPreview=ref(''), photoVideo=ref<HTMLVideoElement>(), photoCameraReady=ref(false)
+const photoModes:{value:PhotoView;label:string}[]=[{value:'label',label:'Center label'},{value:'spine',label:'Spine'},{value:'cover',label:'Front cover'}]
+const photoModeLabel=computed(()=>photoModes.find(mode=>mode.value===photoMode.value)?.label||'Center label')
+const photoModeHint=computed(()=>photoMode.value==='spine'?'Fill the frame with the printed spine text.':photoMode.value==='cover'?'Center the front cover in the frame.':'Center the label in the frame.')
+let pendingPhoto:{data:string;mime:string;blob:Blob}|null=null
+let photoStream:MediaStream|undefined
+const matchFields=reactive({artist:'',title:'',label:'',catalog_number:''})
+const matchDetails=reactive({media_condition:'',sleeve_condition:'',notes:''})
 const recordTab=ref<'identify'|'manual'>('identify')
-const barcodeInput=ref(''), barcodeVideo=ref<HTMLVideoElement>(), barcodeScanning=ref(false), barcodeBusy=ref(false), barcodeMessage=ref('')
-const barcodePhotoInput=ref<HTMLInputElement>(), barcodePhotoBusy=ref(false)
-let barcodeControls:{stop:()=>void}|undefined
 const recordDraft = reactive({ artist:'', title:'', label:'', catalog_number:'', barcode:'', year:null as number|null, country:'', format:'Vinyl', cover_url:'', media_condition:'', sleeve_condition:'', notes:'' })
 const editingRecord = ref<string|null>(null)
 async function loadRecords() {
@@ -54,68 +75,147 @@ async function loadRecords() {
   catch(e) { recordError.value=(e as Error).message }
   finally { recordBusy.value=false }
 }
-function openRecords() { view.value='records'; recordTab.value='identify'; void loadRecords() }
-watch(view, value => { if(value!=='records' && barcodeScanning.value) void stopBarcodeScan() })
-function newRecord() { editingRecord.value=null; recordTab.value='identify'; Object.assign(recordDraft,{artist:'',title:'',label:'',catalog_number:'',barcode:'',year:null,country:'',format:'Vinyl',cover_url:'',media_condition:'',sleeve_condition:'',notes:'',discogs_id:null}) }
-function editRecord(record:RecordItem) { editingRecord.value=record.id; recordTab.value='manual'; Object.assign(recordDraft,record) }
+function openRecords() { view.value='records'; recordTab.value='identify'; sessionAdded.value=0; resetIdentify(); void loadRecords() }
+watch(view, value => { if(value!=='records') stopPhotoCamera() })
+function newRecord() { editingRecord.value=null; recordTab.value='identify'; Object.assign(recordDraft,{artist:'',title:'',label:'',catalog_number:'',barcode:'',year:null,country:'',format:'Vinyl',cover_url:'',media_condition:'',sleeve_condition:'',notes:'',discogs_id:null}); resetIdentify() }
+function selectIdentifyTab() { editingRecord.value=null; recordTab.value='identify' }
+function selectManualTab() { resetIdentify(); recordTab.value='manual' }
+function editRecord(record:RecordItem) { resetIdentify(); editingRecord.value=record.id; recordTab.value='manual'; Object.assign(recordDraft,record) }
 async function saveRecord() {
   recordBusy.value=true; recordError.value=''
   try { await api(editingRecord.value?`/api/records/${editingRecord.value}`:'/api/records',{method:editingRecord.value?'PUT':'POST',body:JSON.stringify(recordDraft)}); await loadRecords(); newRecord() }
   catch(e) { recordError.value=(e as Error).message }
   finally { recordBusy.value=false }
 }
-async function deleteRecord(record:RecordItem) { if(!confirm(`Remove “${record.title}” from your collection?`)) return; try { await api(`/api/records/${record.id}`,{method:'DELETE'}); await loadRecords(); newRecord() } catch(e) { recordError.value=(e as Error).message } }
-async function revealDiscogsResults() { if(discogsResults.value.length){await nextTick();discogsResultsEl.value?.scrollIntoView({behavior:'smooth',block:'start'})} }
-async function searchDiscogs() { const query=discogsQuery.value.trim(); if(query.length<2){discogsMessage.value='Enter at least 2 characters to search.';return} discogsBusy.value=true; recordError.value='';discogsMessage.value='Searching Discogs…';try { discogsResults.value=(await api<{results:DiscogsCandidate[]}>(`/api/records/search?q=${encodeURIComponent(query)}`)).results;discogsMessage.value=discogsResults.value.length?`Found ${discogsResults.value.length} possible pressing${discogsResults.value.length===1?'':'s'}. Choose the one matching your copy.`:'No Discogs pressings found. Try artist and title, catalog number, or add the record manually.';await revealDiscogsResults() } catch(e) { recordError.value=(e as Error).message; discogsResults.value=[];discogsMessage.value='' } finally { discogsBusy.value=false } }
+async function deleteRecord(record:RecordItem) { confirmingRecordId.value=null; try { await api(`/api/records/${record.id}`,{method:'DELETE'}); await loadRecords(); newRecord() } catch(e) { recordError.value=(e as Error).message } }
+function resetIdentify() {
+  stopPhotoCamera()
+  pendingPhoto=null; photoPreview.value=''; photoMessage.value=''; photoProgress.value=''; photoBusy.value=false
+  identifyStep.value='start'
+  discogsResults.value=[]; discogsMessage.value=''; discogsQuery.value=''
+  Object.assign(matchFields,{artist:'',title:'',label:'',catalog_number:''})
+  Object.assign(matchDetails,{media_condition:'',sleeve_condition:'',notes:''})
+}
+function fillMatchFields(fields:{artist?:string|null;title?:string|null;label?:string|null;catalog_number?:string|null}) {
+  Object.assign(matchFields,{artist:fields.artist||'',title:fields.title||'',label:fields.label||'',catalog_number:fields.catalog_number||''})
+}
+async function searchDiscogs(query=discogsQuery.value) {
+  const q=query.trim(); if(q.length<2){discogsMessage.value='Enter at least 2 characters to search.';return}
+  const fromStart=identifyStep.value==='start'
+  discogsBusy.value=true; recordError.value=''; discogsMessage.value='Searching Discogs…'
+  try {
+    discogsResults.value=(await api<{results:DiscogsCandidate[]}>(`/api/records/search?q=${encodeURIComponent(q)}`)).results
+    discogsMessage.value=discogsResults.value.length?`Found ${discogsResults.value.length} possible pressing${discogsResults.value.length===1?'':'s'}. Choose the one matching your copy.`:'No Discogs pressings found. Try artist and title, catalog number, or add the record manually.'
+    if(discogsResults.value.length){ if(fromStart) fillMatchFields({title:q}); identifyStep.value='match' }
+  } catch(e) { recordError.value=(e as Error).message; discogsResults.value=[]; discogsMessage.value='' }
+  finally { discogsBusy.value=false }
+}
+async function searchWithFields() {
+  const q=[matchFields.catalog_number,matchFields.artist,matchFields.title,matchFields.label].map(value=>value.trim()).filter(Boolean).join(' ')
+  if(q.length<2){discogsMessage.value='Enter an artist, title, label, or catalog number to search.';return}
+  discogsQuery.value=q
+  await searchDiscogs(q)
+}
 async function downscalePhoto(file:File) {
   return new Promise<{data:string;mime:string;blob:Blob}>((resolve,reject)=>{const img=new Image(),reader=new FileReader();reader.onerror=()=>reject(new Error('Could not read the selected photo.'));reader.onload=()=>{img.onerror=()=>reject(new Error('Could not open the selected photo.'));img.onload=()=>{const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));const ctx=canvas.getContext('2d');if(!ctx){reject(new Error('Could not resize this photo.'));return}ctx.drawImage(img,0,0,canvas.width,canvas.height);const mime='image/jpeg',data=canvas.toDataURL(mime,.78);canvas.toBlob(blob=>blob?resolve({data,mime,blob}):reject(new Error('Could not compress this photo.')),mime,.78)};img.src=String(reader.result)};reader.readAsDataURL(file)})
 }
-async function decodeBarcodePhoto(event:Event) {
-  const input=event.target as HTMLInputElement,file=input.files?.[0];if(!file)return
-  barcodePhotoBusy.value=true;barcodeMessage.value='Resizing photo before barcode scan…'
-  try {
-    const image=await downscalePhoto(file);barcodeMessage.value='Checking the photo for UPC/EAN barcode…'
-    const results=await readBarcodes(image.blob,{formats:['EAN13','UPCA'],tryHarder:true,maxNumberOfSymbols:4})
-    const found=results.find(result=>/^\d{8,14}$/.test(result.text));const barcode=found?.format==='EAN13'&&found.text.startsWith('0')?found.text.slice(1):found?.text
-    if(!barcode){barcodeMessage.value='No barcode found in that photo. Try a close, clear photo of the barcode, or enter the number manually.';return}
-    barcodeInput.value=barcode;barcodeMessage.value=`Barcode found (${barcode}). Checking Discogs…`;await lookupBarcode(barcode)
-  } catch(error) { barcodeMessage.value=(error as Error).message }
-  finally {barcodePhotoBusy.value=false;input.value=''}
+function stopPhotoCamera() {
+  photoStream?.getTracks().forEach(track=>track.stop())
+  photoStream=undefined
+  if(photoVideo.value) photoVideo.value.srcObject=null
+  photoCameraReady.value=false
 }
-async function identifyRecordPhoto(event:Event) {
-  const file=(event.target as HTMLInputElement).files?.[0]; if(!file)return
-  recordError.value='';photoMessage.value='';photoProgress.value='Preparing photo…';photoBusy.value=true
-  let detectedBarcode:string|undefined
+async function startPhotoCamera() {
+  recordError.value=''; photoMessage.value=''
+  if(!isSecureContext||!navigator.mediaDevices?.getUserMedia){photoInput.value?.click();return}
+  stopPhotoCamera()
+  identifyStep.value='capture'; await nextTick()
+  try {
+    photoStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false})
+    if(!photoVideo.value) throw new Error('Camera preview was not available.')
+    photoVideo.value.srcObject=photoStream
+    await photoVideo.value.play().catch(()=>{})
+  } catch {
+    stopPhotoCamera(); identifyStep.value='start'
+    recordError.value='Could not open the camera. Check that this site can use the camera, or choose a photo instead.'
+  }
+}
+async function chooseRecordPhoto(event:Event) {
+  const input=event.target as HTMLInputElement,file=input.files?.[0]; input.value=''
+  if(!file) return
+  recordError.value=''; photoMessage.value=''; photoProgress.value='Preparing photo…'; photoBusy.value=true
   try {
     const image=await downscalePhoto(file)
+    pendingPhoto=image; photoPreview.value=image.data; identifyStep.value='review'
+  } catch(error) { recordError.value=(error as Error).message }
+  finally { photoBusy.value=false; photoProgress.value='' }
+}
+function capturePhotoFrame() {
+  const video=photoVideo.value
+  if(!video||!video.videoWidth||!video.videoHeight){recordError.value='The camera is not ready yet. Try again in a moment.';return}
+  const scale=Math.min(1,1600/Math.max(video.videoWidth,video.videoHeight))
+  const canvas=document.createElement('canvas')
+  canvas.width=Math.max(1,Math.round(video.videoWidth*scale)); canvas.height=Math.max(1,Math.round(video.videoHeight*scale))
+  const ctx=canvas.getContext('2d'); if(!ctx){recordError.value='Could not capture the photo.';return}
+  ctx.drawImage(video,0,0,canvas.width,canvas.height)
+  const mime='image/jpeg',data=canvas.toDataURL(mime,.82)
+  canvas.toBlob(blob=>{
+    if(!blob){recordError.value='Could not capture the photo.';return}
+    pendingPhoto={data,mime,blob}; photoPreview.value=data; stopPhotoCamera(); identifyStep.value='review'
+  },mime,.82)
+}
+async function identifySelectedPhoto() {
+  if(!pendingPhoto) return
+  recordError.value=''; photoMessage.value=''; photoProgress.value='Preparing photo…'; photoBusy.value=true
+  let detectedBarcode:string|undefined
+  try {
+    const image=pendingPhoto
     photoProgress.value='Checking the photo for a barcode…'
     try {
       const barcodes=await readBarcodes(image.blob,{formats:['EAN13','UPCA'],tryHarder:true,maxNumberOfSymbols:4})
       const found=barcodes.find(result=>/^\d{8,14}$/.test(result.text))
       const barcode=found?.format==='EAN13'&&found.text.startsWith('0')?found.text.slice(1):found?.text
-      if(barcode){detectedBarcode=barcode;barcodeInput.value=barcode;photoProgress.value=`Barcode found (${barcode}). Checking Discogs first…`;await lookupBarcode(barcode);if(discogsResults.value.length){photoMessage.value=`Barcode ${barcode} matched Discogs. Choose the pressing below.`;await revealDiscogsResults();return} }
+      if(barcode){
+        detectedBarcode=barcode
+        photoProgress.value=`Barcode found (${barcode}). Checking Discogs first…`
+        const results=await lookupBarcode(barcode)
+        if(results.length){
+          fillMatchFields(results[0])
+          discogsMessage.value=`Found ${results.length} possible pressing${results.length===1?'':'s'} from the barcode.`
+          photoMessage.value=`Barcode ${barcode} matched Discogs.`
+          identifyStep.value='match'
+          return
+        }
+      }
     } catch { photoMessage.value='Barcode scan was unavailable for this photo; trying image identification instead.' }
     const barcodeStatus=detectedBarcode?`Barcode ${detectedBarcode} found, but Discogs had no match.`:photoMessage.value.includes('Barcode scan was unavailable')?photoMessage.value:'No barcode found in the photo.'
     photoMessage.value=`${barcodeStatus} Now trying text recognition…`
-    photoProgress.value='No barcode found. Reading the photo with OpenRouter…'
-    const result=await api<{identified:{artist:string|null;title:string|null;label:string|null;catalog_number:string|null};results:DiscogsCandidate[]}>('/api/records/identify',{method:'POST',body:JSON.stringify({image:image.data,mime_type:image.mime})})
+    photoProgress.value='Reading the photo with OpenRouter…'
+    const result=await api<{identified:{artist:string|null;title:string|null;label:string|null;catalog_number:string|null};results:DiscogsCandidate[]}>('/api/records/identify',{method:'POST',body:JSON.stringify({image:image.data,mime_type:image.mime,view:photoMode.value})})
     discogsResults.value=result.results
+    fillMatchFields(result.identified)
     const readable=[result.identified.artist,result.identified.title,result.identified.catalog_number].filter(Boolean).join(' ')
     discogsQuery.value=readable
-    photoMessage.value=readable?`${barcodeStatus} Read from photo: ${readable}${result.results.length?' — choose a matching pressing below.':' — no pressing match found. You can try Search Discogs or add manually.'}`:`${barcodeStatus} Could not read enough text to search. Try a clear label or spine photo.`
-    discogsMessage.value=result.results.length?`Found ${result.results.length} possible pressing${result.results.length===1?'':'s'} from the photo. Choose the one matching your copy.`:''
-    await revealDiscogsResults()
-  } catch(e) { recordError.value=(e as Error).message }
-  finally { photoBusy.value=false;photoProgress.value='';(event.target as HTMLInputElement).value='' }
+    photoMessage.value=readable?`${barcodeStatus} Read from the ${photoModeLabel.value.toLowerCase()}: ${readable}`:`${barcodeStatus} Could not read enough text. Try a clearer photo of the ${photoModeLabel.value.toLowerCase()}.`
+    discogsMessage.value=result.results.length?`Found ${result.results.length} possible pressing${result.results.length===1?'':'s'} from the photo. Choose the one matching your copy.`:'No pressing match found. Edit the details and search again.'
+    identifyStep.value='match'
+  } catch(error) { photoMessage.value=(error as Error).message; recordError.value=(error as Error).message }
+  finally { photoBusy.value=false; photoProgress.value='' }
 }
-async function lookupBarcode(value=barcodeInput.value) { const code=value.trim(); barcodeInput.value=code; if(!/^\d{8,14}$/.test(code)){barcodeMessage.value='Enter a barcode with 8–14 digits.';return} barcodeBusy.value=true;barcodeMessage.value='';try{discogsResults.value=(await api<{results:DiscogsCandidate[]}>(`/api/records/barcode?barcode=${encodeURIComponent(code)}`)).results;barcodeMessage.value=discogsResults.value.length?'Choose the pressing that matches your copy.':'No Discogs match found. Search by artist/title or add it manually.';discogsMessage.value=discogsResults.value.length?`Found ${discogsResults.value.length} possible pressing${discogsResults.value.length===1?'':'s'} from the barcode.`:'';await revealDiscogsResults()}catch(e){recordError.value=(e as Error).message}finally{barcodeBusy.value=false} }
-async function startBarcodeScan() { barcodeMessage.value=''; if(!isSecureContext||!navigator.mediaDevices?.getUserMedia){barcodeMessage.value='Live camera preview needs HTTPS in iOS Safari. Take a barcode photo instead.';barcodePhotoInput.value?.click();return} try { barcodeScanning.value=true; await nextTick(); const reader=new BrowserMultiFormatReader();barcodeControls=await reader.decodeFromConstraints({video:{facingMode:{ideal:'environment'}},audio:false},barcodeVideo.value!, (result)=>{if(result){const format=result.getBarcodeFormat();if(format===BarcodeFormat.UPC_A||format===BarcodeFormat.EAN_13){void stopBarcodeScan();void lookupBarcode(result.getText())}}}) } catch { barcodeScanning.value=false;barcodeMessage.value='Could not start live camera preview. Take a barcode photo instead.';barcodePhotoInput.value?.click() } }
-async function stopBarcodeScan() { barcodeControls?.stop();barcodeControls=undefined;barcodeScanning.value=false }
-async function chooseDiscogs(candidate:DiscogsCandidate) {
+async function lookupBarcode(code:string): Promise<DiscogsCandidate[]> {
+  try {
+    const results=(await api<{results:DiscogsCandidate[]}>(`/api/records/barcode?barcode=${encodeURIComponent(code)}`)).results
+    discogsResults.value=results
+    return results
+  } catch(e) { recordError.value=(e as Error).message; return [] }
+}
+async function chooseDiscogs(candidate:DiscogsCandidate,scanNext=false) {
   discogsBusy.value=true;recordError.value='';discogsMessage.value='Saving selected pressing…'
   try {
-    await api('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist||'Unknown artist',title:candidate.title,label:candidate.label,catalog_number:candidate.catalog_number,barcode:candidate.barcode||'',year:candidate.year,country:candidate.country,format:candidate.format,cover_url:candidate.cover_url,discogs_id:candidate.discogs_id,media_condition:'',sleeve_condition:'',notes:''})})
-    await loadRecords();newRecord();discogsResults.value=[];discogsMessage.value=`Added “${candidate.title}” to your collection.`
+    await api('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist||'Unknown artist',title:candidate.title,label:candidate.label,catalog_number:candidate.catalog_number,barcode:candidate.barcode||'',year:candidate.year,country:candidate.country,format:candidate.format,cover_url:candidate.cover_url,discogs_id:candidate.discogs_id,media_condition:matchDetails.media_condition,sleeve_condition:matchDetails.sleeve_condition,notes:matchDetails.notes})})
+    await loadRecords();sessionAdded.value++;notice.value=`Added “${candidate.title}” to your collection.`
+    newRecord()
+    if(scanNext) await startPhotoCamera()
   } catch(e) { recordError.value=(e as Error).message;discogsMessage.value='' }
   finally { discogsBusy.value=false }
 }
@@ -402,11 +502,12 @@ function exportData() { window.location.assign('/api/export') }
         <div v-if="recordError" class="alert error" role="alert">{{ recordError }}<button class="icon-button" aria-label="Dismiss error" @click="recordError=''">×</button></div>
         <section class="settings-panel wide">
           <div class="record-tabs" role="tablist" aria-label="Add a record">
-            <button role="tab" :aria-selected="recordTab==='identify'" :class="{selected:recordTab==='identify'}" @click="recordTab='identify';editingRecord=null">Identify record</button>
-            <button role="tab" :aria-selected="recordTab==='manual'" :class="{selected:recordTab==='manual'}" @click="recordTab='manual'">Add manually</button>
+            <button id="record-tab-identify" role="tab" aria-controls="record-panel-identify" :aria-selected="recordTab==='identify'" :class="{selected:recordTab==='identify'}" @click="selectIdentifyTab">Identify record</button>
+            <button id="record-tab-manual" role="tab" aria-controls="record-panel-manual" :aria-selected="recordTab==='manual'" :class="{selected:recordTab==='manual'}" @click="selectManualTab">Add manually</button>
           </div>
-          <h2 v-if="recordTab==='manual'">{{ editingRecord ? 'Edit record' : 'Add a record' }}</h2>
-          <form v-if="recordTab==='manual'" class="record-form" @submit.prevent="saveRecord">
+          <div v-if="recordTab==='manual'" id="record-panel-manual" role="tabpanel" aria-labelledby="record-tab-manual">
+          <h2>{{ editingRecord ? 'Edit record' : 'Add a record' }}</h2>
+          <form class="record-form" @submit.prevent="saveRecord">
             <label>Artist<input v-model="recordDraft.artist" required maxlength="300"></label>
             <label>Title<input v-model="recordDraft.title" required maxlength="300"></label>
             <label>Label<input v-model="recordDraft.label" maxlength="300"></label>
@@ -414,23 +515,171 @@ function exportData() { window.location.assign('/api/export') }
             <label>Year<input v-model.number="recordDraft.year" type="number" min="1800" max="2200"></label>
             <label>Country<input v-model="recordDraft.country" maxlength="100"></label>
             <label>Format<input v-model="recordDraft.format" maxlength="100"></label>
-            <label>Barcode<input v-model="recordDraft.barcode" inputmode="numeric" maxlength="32"></label>
             <label>Cover image URL<input v-model="recordDraft.cover_url" type="url" placeholder="https://…"></label>
             <label>Media condition<input v-model="recordDraft.media_condition" maxlength="100" placeholder="e.g. VG+"></label>
             <label>Sleeve condition<input v-model="recordDraft.sleeve_condition" maxlength="100" placeholder="e.g. VG+"></label>
             <label class="record-notes">Notes<textarea v-model="recordDraft.notes" rows="3" maxlength="50000"></textarea></label>
             <div class="button-row record-actions"><button class="primary" :disabled="recordBusy">{{ recordBusy ? 'Saving…' : editingRecord ? 'Save changes' : 'Add record' }}</button><button v-if="editingRecord" type="button" class="secondary" @click="newRecord">Cancel edit</button></div>
           </form>
-          <div v-if="recordTab==='identify'" class="discogs-search"><h2>Identify a record</h2><h3>Scan a barcode</h3><div class="inline-form"><label class="grow">UPC or EAN barcode<input v-model="barcodeInput" inputmode="numeric" autocomplete="off" maxlength="14" placeholder="Scan or enter 8–14 digits"></label><button type="button" class="secondary" :disabled="barcodeBusy||barcodePhotoBusy" @click="lookupBarcode()">{{ barcodeBusy?'Looking up…':'Look up barcode' }}</button><button v-if="!barcodeScanning" type="button" class="secondary" @click="startBarcodeScan">Scan with camera</button><button v-else type="button" class="secondary" @click="stopBarcodeScan">Stop camera</button><input ref="barcodePhotoInput" class="visually-hidden" type="file" accept="image/*" capture="environment" @change="decodeBarcodePhoto"></div><div v-if="barcodeBusy||barcodePhotoBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ barcodeMessage }}</span><i aria-hidden="true"></i></div><div v-if="barcodeScanning" class="barcode-camera"><video ref="barcodeVideo" autoplay muted playsinline aria-label="Barcode camera preview"/></div><p v-if="barcodeMessage&&!barcodeBusy&&!barcodePhotoBusy" class="small muted" role="status">{{ barcodeMessage }}</p>
-            <h3 class="discogs-heading">Identify from a photo</h3><p class="small muted">Photograph the center label, spine, or cover. The photo is resized on this device before upload.</p><div class="inline-form photo-actions"><input ref="photoInput" class="visually-hidden" type="file" accept="image/*" capture="environment" @change="identifyRecordPhoto"><button type="button" class="secondary" :disabled="photoBusy" @click="photoInput?.click()">{{ photoBusy?'Reading photo…':'Take or choose photo' }}</button></div><div v-if="photoBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ photoProgress }}</span><i aria-hidden="true"></i></div><p v-if="photoMessage" class="small muted" role="status">{{ photoMessage }}</p>
-            <h3 class="discogs-heading">Find by artist, title, or catalog number</h3><form class="inline-form" @submit.prevent="searchDiscogs"><label class="grow">Discogs search<input v-model="discogsQuery" required minlength="2" maxlength="200" placeholder="e.g. artist and album title"></label><button type="submit" class="secondary" :disabled="discogsBusy">{{ discogsBusy?'Searching…':'Search Discogs' }}</button></form><div v-if="discogsBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ discogsMessage || 'Searching Discogs…' }}</span><i aria-hidden="true"></i></div><p v-else-if="discogsMessage" class="small muted" role="status">{{ discogsMessage }}</p>
-            <div v-if="discogsResults.length" ref="discogsResultsEl" class="discogs-results"><p class="small muted">US pressings are listed first; other countries are included. Choose the exact pressing you own.</p><article v-for="candidate in discogsResults" :key="candidate.discogs_id" class="discogs-candidate"><div class="record-thumb"><img v-if="candidate.cover_url" :src="candidate.cover_url" alt=""></div><div class="record-copy"><strong>{{ candidate.title }}</strong><span>{{ candidate.artist || 'Unknown artist' }}<template v-if="candidate.year"> · {{ candidate.year }}</template></span><small>{{ [candidate.label,candidate.catalog_number,candidate.country,candidate.format].filter(Boolean).join(' · ') }}</small></div><a :href="candidate.discogs_url" target="_blank" rel="noopener noreferrer">Discogs</a><button class="secondary" :disabled="discogsBusy" @click="chooseDiscogs(candidate)">{{ discogsBusy?'Adding…':'Choose & add' }}</button></article></div>
+          </div>
+          <div v-if="recordTab==='identify'" id="record-panel-identify" role="tabpanel" aria-labelledby="record-tab-identify" class="discogs-search">
+            <input ref="photoInput" class="visually-hidden" type="file" accept="image/*" @change="chooseRecordPhoto">
+            <p v-if="sessionAdded" class="session-count" role="status"><Icon name="check" :size="15"/> {{ sessionAdded }} added this session</p>
+            <template v-if="identifyStep==='start'">
+              <h2>Identify a record</h2>
+              <p class="small muted">Photograph the center label, spine, or front cover. We check for a barcode first, then read the printed text and find the pressing on Discogs.</p>
+              <div class="photo-mode-group">
+                <span class="small muted">What are you photographing?</span>
+                <div class="photo-modes" role="group" aria-label="Photo subject">
+                  <button v-for="mode in photoModes" :key="mode.value" type="button" :class="{selected:photoMode===mode.value}" :aria-pressed="photoMode===mode.value" @click="photoMode=mode.value">{{ mode.label }}</button>
+                </div>
+              </div>
+              <div class="photo-primary">
+                <button type="button" class="primary photo-cta" :disabled="photoBusy" @click="startPhotoCamera"><Icon name="disc" :size="20"/>Photograph a record</button>
+                <button type="button" class="secondary" :disabled="photoBusy" @click="photoInput?.click()">Choose a photo</button>
+              </div>
+              <div v-if="photoBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ photoProgress }}</span><i aria-hidden="true"></i></div>
+              <h3 class="discogs-heading">Or search Discogs manually</h3>
+              <form class="inline-form" @submit.prevent="searchDiscogs()"><label class="grow">Discogs search<input v-model="discogsQuery" required minlength="2" maxlength="200" placeholder="e.g. artist and album title"></label><button type="submit" class="secondary" :disabled="discogsBusy">{{ discogsBusy?'Searching…':'Search Discogs' }}</button></form>
+              <div v-if="discogsBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ discogsMessage || 'Searching Discogs…' }}</span><i aria-hidden="true"></i></div>
+              <p v-else-if="discogsMessage" class="small muted" role="status">{{ discogsMessage }}</p>
+            </template>
+            <template v-else-if="identifyStep==='capture'">
+              <h2>Photograph the {{ photoModeLabel.toLowerCase() }}</h2>
+              <div class="photo-mode-group">
+                <div class="photo-modes" role="group" aria-label="Photo subject">
+                  <button v-for="mode in photoModes" :key="mode.value" type="button" :class="{selected:photoMode===mode.value}" :aria-pressed="photoMode===mode.value" @click="photoMode=mode.value">{{ mode.label }}</button>
+                </div>
+              </div>
+              <div class="photo-frame">
+                <video ref="photoVideo" autoplay muted playsinline aria-label="Record camera preview" @loadedmetadata="photoCameraReady=true"></video>
+                <div class="photo-guide-overlay" aria-hidden="true"><div class="photo-guide-box"></div></div>
+                <p v-if="!photoCameraReady" class="photo-camera-wait">Starting camera…</p>
+              </div>
+              <p class="small muted">{{ photoModeHint }}</p>
+              <div class="button-row photo-actions">
+                <button type="button" class="primary" :disabled="!photoCameraReady" @click="capturePhotoFrame">Take photo</button>
+                <button type="button" class="secondary" @click="resetIdentify">Cancel</button>
+              </div>
+            </template>
+            <template v-else-if="identifyStep==='review'">
+              <h2>Use this photo?</h2>
+              <p class="small muted">Make sure the {{ photoModeLabel.toLowerCase() }} is sharp and readable.</p>
+              <div class="photo-frame"><img :src="photoPreview" :alt="`Photo of the record ${photoModeLabel.toLowerCase()}`"></div>
+              <div v-if="photoBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ photoProgress }}</span><i aria-hidden="true"></i></div>
+              <p v-if="photoMessage&&!photoBusy" class="small muted" role="status">{{ photoMessage }}</p>
+              <div class="button-row photo-actions">
+                <button type="button" class="primary" :disabled="photoBusy" @click="identifySelectedPhoto">Use this photo</button>
+                <button type="button" class="secondary" :disabled="photoBusy" @click="startPhotoCamera">Retake</button>
+                <button type="button" class="secondary" :disabled="photoBusy" @click="resetIdentify">Cancel</button>
+              </div>
+            </template>
+            <template v-else>
+              <h2>Match your record</h2>
+              <p v-if="photoMessage" class="small muted match-source" role="status">{{ photoMessage }}</p>
+              <div class="match-fields">
+                <label>Artist<input v-model="matchFields.artist" maxlength="300"></label>
+                <label>Title<input v-model="matchFields.title" maxlength="300"></label>
+                <label>Catalog number<input v-model="matchFields.catalog_number" maxlength="100"></label>
+                <label>Label<input v-model="matchFields.label" maxlength="300"></label>
+              </div>
+              <div class="button-row match-actions">
+                <button type="button" class="primary" :disabled="discogsBusy" @click="searchWithFields">Search Discogs with these</button>
+                <button type="button" class="secondary" :disabled="discogsBusy" @click="resetIdentify">Scan another record</button>
+              </div>
+              <div v-if="discogsBusy" class="remote-progress" role="status" aria-live="polite"><span class="progress-spinner" aria-hidden="true"></span><span>{{ discogsMessage || 'Searching Discogs…' }}</span><i aria-hidden="true"></i></div>
+              <p v-else-if="discogsMessage" class="small muted" role="status">{{ discogsMessage }}</p>
+              <details v-if="discogsResults.length" class="save-details">
+                <summary>Condition &amp; notes (optional)</summary>
+                <div class="save-details-grid">
+                  <label>Media condition<input v-model="matchDetails.media_condition" maxlength="100" placeholder="e.g. VG+"></label>
+                  <label>Sleeve condition<input v-model="matchDetails.sleeve_condition" maxlength="100" placeholder="e.g. VG+"></label>
+                  <label class="save-notes">Notes<textarea v-model="matchDetails.notes" rows="2" maxlength="50000"></textarea></label>
+                </div>
+              </details>
+              <div v-if="discogsResults.length" class="discogs-results">
+                <p class="small muted">US pressings are listed first; other countries are included. Choose the exact pressing you own.</p>
+                <article v-for="candidate in discogsResults" :key="candidate.discogs_id" class="discogs-candidate">
+                  <div class="record-thumb candidate-thumb"><img v-if="candidate.cover_url" :src="candidate.cover_url" alt=""><Icon v-else name="disc" :size="30"/></div>
+                  <div class="record-copy">
+                    <strong>{{ candidate.title }} <span v-if="ownedDiscogsIds.has(candidate.discogs_id)" class="owned-badge">Already owned</span></strong>
+                    <span>{{ candidate.artist || 'Unknown artist' }}<template v-if="candidate.year"> · {{ candidate.year }}</template></span>
+                    <div class="candidate-chips">
+                      <span v-if="candidate.catalog_number" class="candidate-chip">{{ candidate.catalog_number }}</span>
+                      <span v-if="candidate.country" class="candidate-chip">{{ candidate.country }}</span>
+                      <span v-if="candidate.format" class="candidate-chip">{{ candidate.format }}</span>
+                      <span v-if="candidate.label" class="candidate-chip muted-chip">{{ candidate.label }}</span>
+                    </div>
+                  </div>
+                  <div class="candidate-actions">
+                    <a :href="candidate.discogs_url" target="_blank" rel="noopener noreferrer">Discogs</a>
+                    <button class="primary" :disabled="discogsBusy" @click="chooseDiscogs(candidate)">{{ discogsBusy?'Adding…':'Choose & add' }}</button>
+                    <button class="secondary" :disabled="discogsBusy" @click="chooseDiscogs(candidate,true)">Add &amp; scan next</button>
+                  </div>
+                </article>
+              </div>
+            </template>
           </div>
         </section>
-        <section class="record-list"><div class="record-list-heading"><h2>Your records <span class="muted">· {{ records.length }}</span></h2><label class="search-field"><Icon name="search" :size="18"/><input v-model="recordQuery" aria-label="Search records" placeholder="Search records…" @input="loadRecords"></label></div>
+        <section class="record-list">
+          <div class="record-list-heading">
+            <h2>Your records <span class="muted">· {{ records.length }}</span></h2>
+            <div class="record-list-controls">
+              <label class="search-field"><Icon name="search" :size="18"/><input v-model="recordQuery" aria-label="Search records" placeholder="Search records…" @input="queueRecordSearch"></label>
+              <select v-model="recordSort" aria-label="Sort records">
+                <option value="artist">Artist A–Z</option>
+                <option value="title">Title A–Z</option>
+                <option value="year">Year: newest</option>
+                <option value="added">Recently added</option>
+              </select>
+              <div class="view-toggle">
+                <button class="icon-button" :class="{selected:recordLayout==='grid'}" :aria-pressed="recordLayout==='grid'" aria-label="Record grid view" @click="recordLayout='grid'"><Icon name="grid" :size="17"/></button>
+                <button class="icon-button" :class="{selected:recordLayout==='list'}" :aria-pressed="recordLayout==='list'" aria-label="Record list view" @click="recordLayout='list'"><Icon name="list" :size="19"/></button>
+              </div>
+            </div>
+          </div>
           <p v-if="recordBusy && !records.length" class="muted">Loading records…</p>
-          <div v-else-if="!records.length" class="empty-state"><h2>No records yet.</h2><p>Add a record manually, or use search to find one in your collection.</p></div>
-          <div v-else class="record-rows"><article v-for="record in records" :key="record.id" class="record-row"><div class="record-thumb"><img v-if="record.cover_url" :src="record.cover_url" :alt="`${record.title} cover`"><Icon v-else name="disc" :size="28"/></div><div class="record-copy"><strong>{{ record.title }}</strong><span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template></span><small>{{ [record.label,record.catalog_number,record.country,record.format].filter(Boolean).join(' · ') }}</small></div><button class="secondary" @click="editRecord(record)">Edit</button><button class="text-danger" @click="deleteRecord(record)">Delete</button></article></div>
+          <div v-else-if="!records.length" class="empty-state"><h2>No records yet.</h2><p>Photograph a label or spine to start.</p></div>
+          <div v-else-if="recordLayout==='grid'" class="music-grid record-grid">
+            <article v-for="record in sortedRecords" :key="record.id" class="record-card">
+              <button class="cover-button" :aria-label="`Edit ${record.title}`" @click="editRecord(record)"><Cover :url="record.cover_url" :title="record.title" :artist="record.artist"/><span class="cover-edit"><Icon name="edit" :size="16"/>Edit record</span></button>
+              <div class="record-card-copy">
+                <strong>{{ record.title }}</strong>
+                <span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template></span>
+                <small>{{ recordSubtitle(record) }}</small>
+                <p v-if="recordConditionLine(record)" class="record-card-details">{{ recordConditionLine(record) }}</p>
+                <footer>
+                  <span>Added {{ date(record.added_at) }}</span>
+                  <div class="record-card-actions">
+                    <template v-if="confirmingRecordId===record.id">
+                      <span class="confirm-label">Remove?</span>
+                      <button class="secondary" @click="confirmingRecordId=null">Cancel</button>
+                      <button class="text-danger" @click="deleteRecord(record)">Remove</button>
+                    </template>
+                    <template v-else>
+                      <button class="secondary" @click="editRecord(record)">Edit</button>
+                      <button class="text-danger" @click="confirmingRecordId=record.id">Delete</button>
+                    </template>
+                  </div>
+                </footer>
+              </div>
+            </article>
+          </div>
+          <div v-else class="record-rows">
+            <article v-for="record in sortedRecords" :key="record.id" class="record-row">
+              <div class="record-thumb"><img v-if="record.cover_url" :src="record.cover_url" :alt="`${record.title} cover`"><Icon v-else name="disc" :size="28"/></div>
+              <div class="record-copy"><strong>{{ record.title }}</strong><span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template></span><small>{{ recordSubtitle(record) }}</small><small v-if="recordConditionLine(record)">{{ recordConditionLine(record) }}</small></div>
+              <template v-if="confirmingRecordId===record.id">
+                <span class="confirm-label">Remove?</span>
+                <button class="secondary" @click="confirmingRecordId=null">Cancel</button>
+                <button class="text-danger" @click="deleteRecord(record)">Remove</button>
+              </template>
+              <template v-else>
+                <button class="secondary" @click="editRecord(record)">Edit</button>
+                <button class="text-danger" @click="confirmingRecordId=record.id">Delete</button>
+              </template>
+            </article>
+          </div>
         </section>
       </section>
       <section v-else-if="view==='years'" class="page-content">

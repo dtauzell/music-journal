@@ -163,7 +163,23 @@ const recordSchema = z.object({
   media_condition: z.string().trim().max(100).default(''), sleeve_condition: z.string().trim().max(100).default(''), notes: z.string().max(50000).default(''),
   discogs_id: z.number().int().positive().nullable().default(null)
 })
-function prioritizeUsPressings<T extends {country:string}>(items:T[]) { return [...items].sort((a,b)=>Number(b.country==='US')-Number(a.country==='US')) }
+function prioritizeDiscogsResults<T extends {country:string;title?:string;format?:string}>(items:T[]) {
+  const editionRank = (item:T) => {
+    const details = `${item.title || ''} ${item.format || ''}`
+    return /\b(limited edition|numbered|promo(?:tional)?|test pressing)\b/i.test(details) ? 1 : 0
+  }
+  return [...items].sort((a,b)=>editionRank(a)-editionRank(b)||Number(b.country==='US')-Number(a.country==='US'))
+}
+function prioritizeIdentifiedMatches<T extends {country:string;title?:string;format?:string;artist?:string;catalog_number?:string}>(items:T[], identified:{artist:string|null;title:string|null;catalog_number:string|null}) {
+  const normalize = (value:string) => value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim()
+  const editionRank = (item:T) => /\b(limited edition|numbered|promo(?:tional)?|test pressing)\b/i.test(`${item.title||''} ${item.format||''}`) ? 1 : 0
+  const rank = (item:T) => {
+    const artist=normalize(item.artist||''), title=normalize(item.title||''), catalog=normalize(item.catalog_number||'')
+    const wantedArtist=normalize(identified.artist||''), wantedTitle=normalize(identified.title||''), wantedCatalog=normalize(identified.catalog_number||'')
+    return Number(Boolean(wantedArtist&&artist===wantedArtist))*4 + Number(Boolean(wantedTitle&&title===wantedTitle))*4 + Number(Boolean(wantedCatalog&&catalog===wantedCatalog))*8
+  }
+  return [...items].sort((a,b)=>rank(b)-rank(a)||editionRank(a)-editionRank(b)||Number(b.country==='US')-Number(a.country==='US'))
+}
 app.get('/api/records', async c => {
   const q = (c.req.query('q') || '').trim().slice(0, 200)
   const rows = await c.env.DB.prepare(`SELECT * FROM records WHERE user_id=? AND (?='' OR artist LIKE ? OR title LIKE ? OR label LIKE ? OR catalog_number LIKE ?) ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, added_at DESC`)
@@ -204,7 +220,7 @@ app.get('/api/records/search', async c => {
       const parts = (r.title || '').split(' - ')
       return { discogs_id:r.id!, artist:parts.length > 1 ? parts.shift()!.trim() : '', title:parts.join(' - ').trim() || r.title!, year:Number(r.year) || null, country:r.country || '', label:(r.label || []).join(', '), catalog_number:r.catno || '', format:(r.format || []).join(', ') || 'Vinyl', cover_url:r.thumb && /^https:\/\//.test(r.thumb) ? r.thumb : '', discogs_url:`https://www.discogs.com/release/${r.id}` }
     })
-    return c.json({ results:prioritizeUsPressings(results).slice(0,20) })
+    return c.json({ results:prioritizeDiscogsResults(results).slice(0,20) })
   } catch (error) {
     if (error instanceof HTTPException) throw error
     return fail(502, 'Discogs search timed out or could not complete. Try again or add the record manually.')
@@ -227,23 +243,24 @@ app.get('/api/records/barcode', async c => {
     let body=await lookup(barcode)
     if(!body.results?.length) { const alternate=barcode.length===12?`0${barcode}`:barcode.startsWith('0')?barcode.slice(1):''; if(alternate) body=await lookup(alternate) }
     const results=(body.results||[]).filter(r=>Number.isInteger(r.id)&&r.title).slice(0,50).map(r=>{const parts=(r.title||'').split(' - ');return {discogs_id:r.id!,artist:parts.length>1?parts.shift()!.trim():'',title:parts.join(' - ').trim()||r.title!,year:Number(r.year)||null,country:r.country||'',label:(r.label||[]).join(', '),catalog_number:r.catno||'',barcode,format:(r.format||[]).join(', ')||'Vinyl',cover_url:r.thumb&&/^https:\/\//.test(r.thumb)?r.thumb:'',discogs_url:`https://www.discogs.com/release/${r.id}`}})
-    return c.json({results:prioritizeUsPressings(results).slice(0,20)})
+    return c.json({results:prioritizeDiscogsResults(results).slice(0,20)})
   } catch(error) { if(error instanceof HTTPException) throw error; return fail(502,'Discogs barcode lookup timed out or could not complete. Search manually instead.') }
 })
 app.post('/api/records/identify', async c => {
   const key=c.env.OPENROUTER_API_KEY
   if(!key) return fail(503,'Photo identification needs an OpenRouter API key configured on the server.')
-  const data=z.object({image:z.string().max(2_800_000),mime_type:z.enum(['image/jpeg','image/png','image/webp'])}).parse(await c.req.json())
+  const data=z.object({image:z.string().max(2_800_000),mime_type:z.enum(['image/jpeg','image/png','image/webp']),view:z.enum(['label','spine','cover']).optional()}).parse(await c.req.json())
   if(!data.image.startsWith('data:'+data.mime_type+';base64,')) return fail(400,'The photo data did not match its image type.')
-  const model=c.env.OPENROUTER_VISION_MODEL||'z-ai/glm-5.3-flash:tee'
-  const fallbackModel=c.env.OPENROUTER_VISION_FALLBACK_MODEL||'~openai/gpt-luna-latest'
+  const model=c.env.OPENROUTER_VISION_MODEL||'openai/gpt-6-luna'
+  const fallbackModel=c.env.OPENROUTER_VISION_FALLBACK_MODEL||'z-ai/glm-5.3-flash:tee'
   const identifiedSchema=z.object({artist:z.string().nullable(),title:z.string().nullable(),label:z.string().nullable(),catalog_number:z.string().nullable()})
+  const photoSubject=data.view==='spine'?'spine':data.view==='cover'?'front cover':'center label'
   let identified:z.infer<typeof identifiedSchema>|undefined, finalStatus:number|undefined
   try {
     for(const activeModel of [...new Set([model,fallbackModel])]) {
       const requestedAt=now()
       try {
-        const response=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json','HTTP-Referer':c.env.APP_ORIGIN,'X-Title':'Music Journal'},body:JSON.stringify({model:activeModel,provider:{zdr:true},usage:{include:true},temperature:0,max_tokens:300,messages:[{role:'user',content:[{type:'text',text:'Read this vinyl record cover, spine, or center label. Return only a JSON object with string or null fields artist, title, label, catalog_number. Copy visible text exactly. Do not guess any unreadable field; use null.'},{type:'image_url',image_url:{url:data.image}}]}]}),signal:AbortSignal.timeout(25_000)})
+        const response=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json','HTTP-Referer':c.env.APP_ORIGIN,'X-Title':'Music Journal'},body:JSON.stringify({model:activeModel,provider:{zdr:true},usage:{include:true},temperature:0,max_tokens:300,messages:[{role:'user',content:[{type:'text',text:`Read this photo of a vinyl record ${photoSubject}. Return only a JSON object with string or null fields artist, title, label, catalog_number. Copy visible text exactly. Do not guess any unreadable field; use null.`},{type:'image_url',image_url:{url:data.image}}]}]}),signal:AbortSignal.timeout(25_000)})
         if(!response.ok) {
           finalStatus=response.status
           const responseError=(await response.text()).slice(0,1600)
@@ -284,7 +301,7 @@ app.post('/api/records/identify', async c => {
     if(!discogs.ok) return c.json({identified,results:[]})
     const catalog=await discogs.json() as {results?:Array<{id?:number;title?:string;year?:number|string;country?:string;label?:string[];catno?:string;format?:string[];thumb?:string}>}
     const results=(catalog.results||[]).filter(r=>Number.isInteger(r.id)&&r.title).slice(0,50).map(r=>{const parts=(r.title||'').split(' - ');return {discogs_id:r.id!,artist:parts.length>1?parts.shift()!.trim():'',title:parts.join(' - ').trim()||r.title!,year:Number(r.year)||null,country:r.country||'',label:(r.label||[]).join(', '),catalog_number:r.catno||'',barcode:'',format:(r.format||[]).join(', ')||'Vinyl',cover_url:r.thumb&&/^https:\/\//.test(r.thumb)?r.thumb:'',discogs_url:`https://www.discogs.com/release/${r.id}`}})
-    return c.json({identified,results:prioritizeUsPressings(results).slice(0,20)})
+    return c.json({identified,results:prioritizeIdentifiedMatches(results,identified).slice(0,20)})
   } catch(error) { if(error instanceof HTTPException) throw error; return fail(502,'Photo identification could not complete. Search manually or add the record by hand.') }
 })
 
