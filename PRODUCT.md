@@ -16,21 +16,21 @@ Music Journal is a private, self-hosted journal for albums and songs, built for 
 
 ## Positioning
 
-Music Journal combines per-account private listening notes with an owned-record collection, and supports saving the currently playing track from the macOS Music app through a capture-only Shortcut. It is invitation-only and does not provide public profiles or social sharing.
+Music Journal combines per-account private listening notes with an owned-record collection. It is invitation-only and does not provide public profiles or social sharing.
 
 ## Operating Context
 
-The app is used in a web browser and can be installed as a PWA. It can be run locally or self-hosted on Cloudflare Workers with D1. The macOS Shortcut can capture the currently playing music. Private journal operations require a network connection.
+The app is used in a web browser and can be installed as a PWA. It can be run locally or self-hosted on Cloudflare Workers with D1. Previously configured macOS Music Shortcuts can still capture currently playing music with an existing capture token; the app no longer provides capture-token setup or management. Private journal operations require a network connection.
 
 ## Capabilities and Constraints
 
 - Add albums and songs from iTunes catalog search or manually; save notes, genre, artwork, Apple Music links, and dates.
 - Search, filter, sort, browse pages, edit, delete, and export the listening library as JSON.
-- Maintain a separate vinyl record collection with Discogs search, barcode/photo identification, manual entry, condition details, notes, sorting, and grid/list views.
+- Maintain a separate vinyl record collection with Apple Music album search, photo text recognition, manual entry, notes, sorting, and grid/list views. Records are saved by album rather than exact pressing.
 - Explore album recommendations and musician credits from a saved album.
 - Accounts use email and password. There is no public registration, self-service password change, or email password recovery. Account creation and password resets use a local command-line script; administrators can authorize email addresses in Settings.
 - Journal entries and collection data are scoped to the signed-in account. Administrators cannot read another account’s entries through the app.
-- Capture credentials can add entries only; they cannot read or edit the journal. Duplicate captures do not overwrite existing notes or metadata.
+- Previously issued capture credentials can add entries only; they cannot read or edit the journal. Duplicate captures do not overwrite existing notes or metadata. The app no longer provides token setup or management.
 - The service worker may cache public app files, but private API responses and records are not cached. Private journal operations need a network connection.
 - Apple Journal import is a separate, locally reviewed migration and not a permanent app feature. No Apple Journal export has been supplied for migration.
 - Open product decisions: whether the app is intended for users beyond the owner and invited accounts, and any required accessibility standard or specific user needs.
@@ -44,5 +44,5 @@ The product is named Music Journal. Its established product language describes i
 - `README.md` documents product capabilities, setup, account management, privacy, deployment, backup, and AI album discovery.
 - `MUSIC_JOURNAL_SPEC.md` documents implemented listening-journal behavior, architecture, authorization, and deliberate exclusions.
 - `record_collection.md` documents the vinyl collection feature and scanning workflows.
-- `public/SHORTCUT.md` documents macOS Music capture setup.
+- `public/SHORTCUT.md` documents legacy macOS Music capture setup for already issued tokens.
 - No sample library data is included; new libraries start empty.

@@ -7,10 +7,11 @@ Each account has its own library. People sign in with an email address and passw
 ## What you can do
 
 - Add albums and songs by searching the iTunes catalog or entering them manually.
+- Keep a separate vinyl record collection with Apple Music album search, photo text recognition, or manual entry. Records are saved by album and do not track exact pressings.
 - Keep a note, genre, artwork, Apple Music link, and dates with each entry.
 - Search your library, filter by album or song and genre, sort, and browse pages.
 - Edit or delete entries, and export your library as JSON.
-- Optionally save the currently playing music from the macOS Music app using a Shortcut. Capture credentials can only add entries; they cannot read or edit your journal. See [Shortcut setup](public/SHORTCUT.md).
+- Previously configured macOS Music Shortcuts can still save the currently playing music. The app no longer provides token setup or management; capture credentials can only add entries and cannot read or edit your journal.
 - Install the app as a PWA in supported browsers. The app shell may be cached, but private journal data requires a network connection.
 
 The app starts with an empty library. It does not include sample data. Apple Journal import is a separate, locally reviewed migration; see [Apple Journal migration](APPLE_JOURNAL_MIGRATION.md).

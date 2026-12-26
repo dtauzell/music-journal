@@ -39,10 +39,8 @@ describe('private journal API',()=>{
     expect((await call(`/api/records/${record.id}`,'DELETE',undefined,'alice-session')).status).toBe(200)
     expect((await (await call('/api/records','GET',undefined,'alice-session')).json() as any).records).toHaveLength(0)
   })
-  it('validates record fields and reports provider setup when Discogs is not configured',async()=>{
+  it('validates record fields',async()=>{
     expect((await call('/api/records','POST',{artist:'',title:'Missing artist'},'alice-session')).status).toBe(400)
-    expect((await call('/api/records/search?q=Kind%20of%20Blue','GET',undefined,'alice-session')).status).toBe(503)
-    expect((await call('/api/records/barcode?barcode=123','GET',undefined,'alice-session')).status).toBe(400)
   })
   it('requires authentication and has a non-authenticated config endpoint',async()=>{
     expect((await call('/api/entries','GET',undefined,'')).status).toBe(401)

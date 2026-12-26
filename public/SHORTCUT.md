@@ -1,6 +1,8 @@
-# Save playing music from your Mac
+# Existing Mac music capture setup
 
-1. In Music Journal, open Settings → Shortcuts, enter a name, and create a token. Copy it immediately; it is shown only once.
+This guide is for a capture token that was already created. Music Journal no longer provides token setup or management in Settings. Previously configured shortcuts continue to work while their token and account remain active. Disabling the account revokes all of its capture tokens.
+
+1. Use the capture token you already created. If you no longer have it, this guide cannot create a replacement.
 2. Open **Keychain Access** on your Mac and choose File → New Password Item. Set **Keychain Item Name** to `music-journal-capture`, **Account Name** to your macOS short username (the output of `whoami` in Terminal), and **Password** to the token. Use your login keychain. Do not put the token in the Shortcut itself.
 3. Save `capture-music.sh` to a permanent location, for example `~/Scripts/capture-music.sh`. In Terminal run `chmod +x ~/Scripts/capture-music.sh`.
 4. Open Shortcuts and create a new Shortcut named “Save to Music Journal”. Add a **Run Shell Script** action using `/bin/bash` with:
@@ -13,7 +15,7 @@
 5. Add **Show Result** to display the capture response. Pin the Shortcut in the menu bar or assign a keyboard shortcut.
 6. Start playback in the Music app and run the Shortcut. Allow Shortcuts to control Music and access the Keychain item if macOS asks. The saved entry will appear after refreshing your library.
 
-The capture token only allows `POST /api/capture`; it cannot read your library or change existing notes. Duplicate saves return the original entry without changing notes or timestamps. Revoke a token in Settings whenever you want to disconnect a Shortcut.
+The capture token only allows `POST /api/capture`; it cannot read your library or change existing notes. Duplicate saves return the original entry without changing notes or timestamps. Disabling the account revokes all of its capture tokens.
 
 ## Troubleshooting
 

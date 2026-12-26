@@ -97,4 +97,21 @@ The app has a clear product structure and gives useful scaffolding to its record
 
 ## Resume from here
 
-The saved critique snapshot is `.impeccable/critique/2026-12-26T18-46-50Z__src-app-vue.md`. To continue, choose one finding to address, such as F6 (reduce density), F7/F3 (error and deletion recovery), or F4/F2 (mobile navigation and grading help). If visual verification is needed, provide a runnable local app URL or enable the local server so the signed-in surface can be inspected.
+The saved critique snapshot is `.impeccable/critique/2026-12-26T18-46-50Z__src-app-vue.md`; its 27/40 score is the pre-change baseline. F1–F8 have now been addressed in source. Resume with a rendered review when the app is available at a local URL, then regenerate the critique snapshot against the updated UI. The previous local server attempt could not bind, so those changes have not been visually checked.
+
+## Follow-up implementation progress
+
+Removed the complete Shortcuts tab and its Apple Music share, capture-token, and setup-guide UI from Settings. Previously issued capture tokens and the capture API remain available to existing integrations; new token setup and token management are no longer available in the app. Updated `README.md`, `PRODUCT.md`, and `public/SHORTCUT.md` to make that limitation clear. Disabling an account still revokes its capture tokens.
+
+Started addressing critique items in priority order:
+
+- **F6:** Kept All music / Albums / Songs and Add music in the main toolbar. Moved Hearted, genre, cover size, grid/list, Pick one for me, and Year in Music into a “More” disclosure. Manual record entry keeps artist, title, and notes prominent; pressing metadata and conditions are collapsed unless editing an existing record.
+- **F7:** Added operation-specific, user-facing record failure messages, retained form values on failure, and added manual-entry/retry actions when identification or search fails.
+- **F3:** Added an Undo action after vinyl record removal. Restoring recreates the record with its details. Signing out clears the pending undo data.
+- **F4:** Mobile navigation now displays destination labels with icons, while the header continues to show the current page.
+- **F2:** Added an inline explanation that VG+ means Very Good Plus.
+- **F1:** Library refreshes now announce “Updating your library…” in a live status region and visually de-emphasize old results until the update completes.
+- **F8:** Added concise password recovery guidance on the sign-in page; record identification and manual entry retain their contextual instructions.
+- **F5:** Added `/` to focus library search and `N` to open Add music, with a compact keyboard tip inside More.
+
+No tests or build were run. Browser visual verification has not been repeated; the previous attempt to start the local UI server failed with `EPERM`.
