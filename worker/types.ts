@@ -1,4 +1,5 @@
 import type { Hono } from 'hono'
+import type { Database } from './database'
 
 export type Account = { id: string; email: string; role: 'admin' | 'user'; enabled: number }
 
@@ -14,7 +15,7 @@ export type Env = {
   DEV_AUTH?: string
 }
 
-export type Vars = { user: Account; tokenId?: string }
+export type Vars = { user: Account; tokenId?: string; db: Database }
 
 export type AppEnv = { Bindings: Env; Variables: Vars }
 

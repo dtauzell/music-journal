@@ -27,7 +27,7 @@ async function lookupViaWeb(c: Context<AppEnv>, link: AppleReference) {
   source.search = track ? new URLSearchParams({ i: track }).toString() : ''
   source.hash = ''
   try {
-    const metadata = await searchAppleMusicLink(key, c.env.DB, c.get('user').id, {
+    const metadata = await searchAppleMusicLink(key, c.get('db'), c.get('user').id, {
       country: link.country, kind: link.kind, id: link.id, url: source.href
     }, url => {
       const citation = appleMusicReference(url)
@@ -50,7 +50,7 @@ async function searchViaWeb(c: Context<AppEnv>, query: string, kind: 'album' | '
   const key = c.env.OPENROUTER_API_KEY
   if (!key) return null
   try {
-    const results = await searchAppleMusicCatalog(key, c.env.DB, c.get('user').id, query, kind)
+    const results = await searchAppleMusicCatalog(key, c.get('db'), c.get('user').id, query, kind)
     return results.map(result => {
       const entry = entrySchema.parse(result)
       return result.year ? { ...entry, year: result.year } : entry
@@ -81,12 +81,11 @@ export function registerDiscoveryRoutes(app: App) {
     const key = c.env.OPENROUTER_API_KEY
     if (!key) return fail(503, 'AI recommendations need an OpenRouter API key configured on the server.')
     const userId = c.get('user').id
-    const seed = await findAlbum(c.env.DB, c.req.param('id'), userId)
+    const seed = await findAlbum(c.get('db'), c.req.param('id'), userId)
     if (!seed) return fail(404, 'Album not found.')
-    const saved = await c.env.DB.prepare("SELECT title, artist FROM entries WHERE user_id=? AND kind='album'")
-      .bind(userId).all<{ title: string; artist: string }>()
+    const saved = await c.get('db').entries().savedAlbums(userId)
     try {
-      const albums = await suggestCatalogAlbums(key, seed, saved.results, c.env.DB, userId, query => searchMusic(query, 'album'))
+      const albums = await suggestCatalogAlbums(key, seed, saved, c.get('db'), userId, query => searchMusic(query, 'album'))
       return c.json({ albums })
     } catch (error) {
       if (error instanceof RecommendationError) return fail(502, error.message)
@@ -98,7 +97,7 @@ export function registerDiscoveryRoutes(app: App) {
   })
 
   app.get('/api/entries/:id/musicians', async c => {
-    const entry = await findAlbum(c.env.DB, c.req.param('id'), c.get('user').id)
+    const entry = await findAlbum(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!entry) return fail(404, 'Album not found.')
     try {
       return c.json(await albumMusicians(entry.title, entry.artist))
@@ -110,9 +109,8 @@ export function registerDiscoveryRoutes(app: App) {
   app.get('/api/musicbrainz/artists/:id/albums', async c => {
     try {
       const albums = await musicianAlbums(c.req.param('id'))
-      const saved = await c.env.DB.prepare("SELECT identity_key FROM entries WHERE user_id=? AND kind='album'")
-        .bind(c.get('user').id).all<{ identity_key: string }>()
-      const keys = new Set(saved.results.map(entry => entry.identity_key))
+      const saved = await c.get('db').entries().savedIdentityKeys(c.get('user').id)
+      const keys = new Set(saved.map(entry => entry.identity_key))
       const unsaved = albums.filter(album => !keys.has(identity({
         kind: 'album', artist: album.artist, title: album.title, album: '', notes: '', genre: '', artwork_url: '', music_url: '', catalog_id: ''
       })))
@@ -153,8 +151,9 @@ export function registerDiscoveryRoutes(app: App) {
     const data = entrySchema.parse(await c.req.json())
     // Only accept an exact match for enrichment; saving manually supplied metadata always works.
     await enrichEntryFromCatalog(data)
-    const result = await saveEntry(c.env.DB, c.get('user').id, data)
-    if (c.get('tokenId')) await c.env.DB.prepare('UPDATE api_tokens SET last_used_at=? WHERE id=?').bind(now(), c.get('tokenId')).run()
+    const result = await saveEntry(c.get('db'), c.get('user').id, data)
+    const tokenId = c.get('tokenId')
+    if (tokenId) await c.get('db').tokens().touch(tokenId, now())
     // A capture credential must not disclose notes when a caller guesses an existing album.
     const response = c.get('tokenId') ? { created: result.created, entry: { id: result.entry!.id } } : result
     return c.json(response, result.created ? 201 : 200)

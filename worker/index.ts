@@ -7,12 +7,17 @@ import { handleError, originCheck, requestBodyLimit, securityHeaders } from './m
 import { registerRecordRoutes } from './records'
 import { registerTokenRoutes } from './tokens'
 import type { AppEnv } from './types'
+import { Database } from './database'
 
 const app = new Hono<AppEnv>()
 
 app.use('*', securityHeaders)
 app.use('*', requestBodyLimit)
 app.use('*', originCheck)
+app.use('*', async (c, next) => {
+  c.set('db', new Database(c.env.DB))
+  await next()
+})
 app.onError(handleError)
 
 // Public routes must be registered before the API authentication middleware.

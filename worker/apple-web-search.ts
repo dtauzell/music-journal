@@ -1,6 +1,9 @@
 import { z } from 'zod'
+import type { Database } from './database'
 import { appleMusicReference, type AppleReference } from '../shared/apple-catalog'
+import { fetchApplePageArtwork } from './apple-page-client'
 import { logOpenRouterCall, openRouterCost, openRouterModel } from './openrouter-log'
+import { OpenRouterRequestError, requestOpenRouter } from './openrouter-client'
 
 const blankToUndefined = (value: unknown) => typeof value === 'string' && value.trim() === '' ? undefined : value
 const yearValue = z.preprocess(blankToUndefined, z.union([
@@ -61,47 +64,6 @@ function coverUrl(metadata: Metadata | undefined): string {
   return ''
 }
 
-// Apple Music album pages expose the cover as og:image; song URLs point at the album page via ?i=.
-async function fetchApplePageArtwork(musicUrl: string): Promise<string> {
-  try {
-    const url = new URL(musicUrl)
-    if (url.protocol !== 'https:' || url.hostname !== 'music.apple.com') return ''
-    url.search = ''
-    url.hash = ''
-    const response = await fetch(url, {
-      headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0 (compatible; MusicJournal/1.0)' },
-      signal: AbortSignal.timeout(5000)
-    })
-    if (!response.ok || !response.body) return ''
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let html = '', received = 0
-    while (received < 120_000) {
-      const { value, done } = await reader.read()
-      if (done) break
-      received += value.byteLength
-      html += decoder.decode(value, { stream: true })
-    }
-    await reader.cancel().catch(() => {})
-    const tag = html.match(/<meta[^>]+property=["']og:image["'][^>]*>/i)?.[0]
-      ?? html.match(/<meta[^>]+content=["'][^"']+["'][^>]+property=["']og:image["'][^>]*>/i)?.[0]
-    const content = tag?.match(/\bcontent=["']([^"']+)["']/i)?.[1]
-    if (!content) return ''
-    const image = new URL(content.replaceAll('&amp;', '&'))
-    if (image.protocol !== 'https:' || image.port || image.username || image.password) return ''
-    if (!(image.hostname === 'mzstatic.com' || image.hostname.endsWith('.mzstatic.com'))) return ''
-    const parts = image.pathname.split('/')
-    const last = parts[parts.length - 1]
-    const extension = last.match(/\.(jpe?g|png|webp)$/i)?.[1]
-    if (extension && /^\d+x\d+[a-z0-9-]*\.(?:jpe?g|png|webp)$/i.test(last)) {
-      parts[parts.length - 1] = `600x600bb.${extension}`
-      image.pathname = parts.join('/')
-    }
-    return image.href
-  } catch { /* Covers are optional; keep the search result without one. */ }
-  return ''
-}
-
 // Apple page titles identify both the release and its artist.
 function pageTitleMetadata(title: string | undefined, kind: string): Metadata | undefined {
   const pageTitle = title?.replace(/^[\u200e\u200f\ufeff]+/, '').trim()
@@ -128,17 +90,16 @@ type WebSearchCompletion = {
 }
 
 async function runWebSearch(
-  key: string, db: D1Database, userId: string,
+  key: string, db: Database, userId: string,
   system: string, userContent: string, maxTokens: number, maxResults: number
 ): Promise<WebSearchCompletion> {
-  const requestedModel = '~deepseek/deepseek-flash-latest', requestedAt = new Date().toISOString()
-  let response: Response
-  try { response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(30000),
-    body: JSON.stringify({
-      model: requestedModel,
+  const requestedModel = '~deepseek/deepseek-flash-latest'
+  let body: unknown
+  let requestedAt: string
+  try {
+    const result = await requestOpenRouter<unknown>({
+      key, db, userId, model: requestedModel, timeoutMs: 30_000,
+      request: {
       provider: { zdr: true },
       usage: { include: true },
       max_tokens: maxTokens,
@@ -154,21 +115,18 @@ async function runWebSearch(
         { role: 'system', content: system },
         { role: 'user', content: userContent }
       ]
+      }
     })
-  }) } catch (error) {
-    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, error: error instanceof Error ? error.message : 'Request failed' })
+    body = result.body
+    requestedAt = result.requestedAt
+  } catch (error) {
+    if (error instanceof OpenRouterRequestError && error.kind === 'invalid-json') {
+      throw new AppleWebSearchError('OpenRouter returned an invalid web search response')
+    }
+    if (error instanceof OpenRouterRequestError && error.kind === 'http') {
+      throw new AppleWebSearchError(`OpenRouter web search returned HTTP ${error.status}`)
+    }
     throw error
-  }
-  if (!response.ok) {
-    const error = `HTTP ${response.status}: ${(await response.text()).slice(0, 1600)}`
-    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, error })
-    throw new AppleWebSearchError(`OpenRouter web search returned HTTP ${response.status}`)
-  }
-  let body: unknown
-  try { body = await response.json() as unknown }
-  catch (error) {
-    await logOpenRouterCall({ db, userId, requestedAt, requestedModel, error: `Invalid JSON response: ${error instanceof Error ? error.message : 'parse failed'}` })
-    throw new AppleWebSearchError('OpenRouter returned an invalid web search response')
   }
   const parsed = responseSchema.safeParse(body)
   const choice = parsed.success ? parsed.data.choices[0] : undefined
@@ -187,7 +145,7 @@ async function runWebSearch(
 
 export async function searchAppleMusicLink(
   key: string,
-  db: D1Database,
+  db: Database,
   userId: string,
   reference: { country: string; kind: string; id: string; url: string },
   matchesCitation: (url: string) => boolean
@@ -248,7 +206,7 @@ export type AppleWebCatalogResult = {
 
 export async function searchAppleMusicCatalog(
   key: string,
-  db: D1Database,
+  db: Database,
   userId: string,
   query: string,
   kind: 'album' | 'song'

@@ -25,39 +25,24 @@ export function registerRecordRoutes(app: App) {
     const userId = c.get('user').id
     const q = (c.req.query('q') || '').trim().slice(0, 200)
     const genre = (c.req.query('genre') || '').trim().slice(0, 100)
-    const conditions = ['user_id=?', "(?='' OR artist LIKE ? OR title LIKE ? OR label LIKE ? OR catalog_number LIKE ?)"]
-    const parameters: (string | number)[] = [userId, q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`]
-    if (genre) {
-      conditions.push('genre = ? COLLATE NOCASE')
-      parameters.push(genre)
-    }
-    const [rows, genreRows] = await c.env.DB.batch([
-      c.env.DB.prepare(`SELECT * FROM records WHERE ${conditions.join(' AND ')} ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, added_at DESC`).bind(...parameters),
-      c.env.DB.prepare("SELECT DISTINCT genre COLLATE NOCASE AS genre FROM records WHERE user_id=? AND genre != '' ORDER BY genre COLLATE NOCASE").bind(userId)
-    ])
-    return c.json({
-      records: rows.results,
-      genres: (genreRows.results as { genre: string }[]).map(row => row.genre)
-    })
+    return c.json(await c.get('db').records().list(userId, q, genre))
   })
 
   app.post('/api/records', async c => {
     const data = recordSchema.parse(await c.req.json()), stamp = now(), recordId = id(), userId = c.get('user').id
-    const record = await c.env.DB.prepare('INSERT INTO records (id,user_id,discogs_id,artist,title,label,catalog_number,barcode,year,country,format,genre,cover_url,media_condition,sleeve_condition,notes,added_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
-      .bind(recordId, userId, ...recordValues(data), stamp, stamp).first()
+    const record = await c.get('db').records().create(recordId, userId, recordValues(data), stamp)
     return c.json({ record }, 201)
   })
 
   app.put('/api/records/:id', async c => {
     const data = recordSchema.parse(await c.req.json())
-    const record = await c.env.DB.prepare('UPDATE records SET discogs_id=?,artist=?,title=?,label=?,catalog_number=?,barcode=?,year=?,country=?,format=?,genre=?,cover_url=?,media_condition=?,sleeve_condition=?,notes=?,updated_at=? WHERE id=? AND user_id=? RETURNING *')
-      .bind(...recordValues(data), now(), c.req.param('id'), c.get('user').id).first()
+    const record = await c.get('db').records().update(c.req.param('id'), c.get('user').id, recordValues(data), now())
     if (!record) fail(404, 'Record not found')
     return c.json({ record })
   })
 
   app.delete('/api/records/:id', async c => {
-    const record = await c.env.DB.prepare('DELETE FROM records WHERE id=? AND user_id=? RETURNING id').bind(c.req.param('id'), c.get('user').id).first()
+    const record = await c.get('db').records().delete(c.req.param('id'), c.get('user').id)
     if (!record) fail(404, 'Record not found')
     return c.json({ ok: true })
   })
@@ -65,12 +50,12 @@ export function registerRecordRoutes(app: App) {
   app.put('/api/records/:id/review', async c => {
     const { entry_id } = z.object({ entry_id: z.string().min(1).max(100) }).parse(await c.req.json())
     const userId = c.get('user').id
-    const record = await c.env.DB.prepare('SELECT id FROM records WHERE id=? AND user_id=?').bind(c.req.param('id'), userId).first()
-    const entry = await c.env.DB.prepare("SELECT id,kind FROM entries WHERE id=? AND user_id=?").bind(entry_id, userId).first<{ id: string; kind: string }>()
+    const record = await c.get('db').records().findOwned(c.req.param('id'), userId)
+    const entry = await c.get('db').records().findEntry(entry_id, userId)
     if (!record) fail(404, 'Record not found')
     if (!entry) fail(404, 'Review not found')
     if (entry.kind !== 'album') fail(400, 'A record can only link to an album review.')
-    await c.env.DB.prepare('UPDATE records SET review_id=?,updated_at=? WHERE id=? AND user_id=?').bind(entry_id, now(), c.req.param('id'), userId).run()
+    await c.get('db').records().setReview(c.req.param('id'), entry_id, userId, now())
     return c.json({ ok: true, review_id: entry_id })
   })
 
@@ -80,7 +65,7 @@ export function registerRecordRoutes(app: App) {
     const data = identifyRequestSchema.parse(await c.req.json())
     if (!data.image.startsWith('data:' + data.mime_type + ';base64,')) return fail(400, 'The photo data did not match its image type.')
     try {
-      const identified = await identifyRecordPhoto(c.env, c.get('user').id, key, data.image)
+      const identified = await identifyRecordPhoto(c.env, c.get('db'), c.get('user').id, key, data.image)
       return c.json({ identified, results: [] })
     } catch (error) {
       if (error instanceof HTTPException) throw error

@@ -1,7 +1,9 @@
 import { z } from 'zod'
+import type { Database } from './database'
 import { logOpenRouterCall, openRouterCost, openRouterModel } from './openrouter-log'
+import { OpenRouterRequestError, requestOpenRouter } from './openrouter-client'
 import type { Env } from './types'
-import { fail, now } from './util'
+import { fail } from './util'
 
 const VISION_PROMPT = 'Read this photo of a vinyl record and return only a JSON object with string or null fields artist and title. Copy visible text exactly. Do not guess unreadable fields.'
 
@@ -63,19 +65,12 @@ function logEmptyCompletion(model: string, choice: CompletionChoice | undefined)
   })
 }
 
-async function attemptIdentification(env: Env, userId: string, key: string, activeModel: string, image: string): Promise<ModelAttempt> {
-  const requestedAt = now()
+async function attemptIdentification(env: Env, db: Database, userId: string, key: string, activeModel: string, image: string): Promise<ModelAttempt> {
+  let requestedAt: string | undefined
   try {
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': env.APP_ORIGIN,
-        'X-Title': 'Music Journal'
-      },
-      body: JSON.stringify({
-        model: activeModel,
+    const result = await requestOpenRouter<CompletionBody>({
+      key, db, userId, model: activeModel, timeoutMs: 25_000, appOrigin: env.APP_ORIGIN,
+      request: {
         provider: { zdr: true },
         usage: { include: true },
         temperature: 0,
@@ -88,15 +83,10 @@ async function attemptIdentification(env: Env, userId: string, key: string, acti
             { type: 'image_url', image_url: { url: image } }
           ]
         }]
-      }),
-      signal: AbortSignal.timeout(25_000)
+      }
     })
-    if (!response.ok) {
-      const responseError = (await response.text()).slice(0, 1600)
-      await logOpenRouterCall({ db: env.DB, userId, requestedAt, requestedModel: activeModel, error: `HTTP ${response.status}: ${responseError}` })
-      return { outcome: 'http-error', status: response.status }
-    }
-    const body = await response.json() as CompletionBody
+    requestedAt = result.requestedAt
+    const { body } = result
     const choice = body.choices?.[0]
     const message = choice?.message
     const text = completionText(message)
@@ -105,15 +95,19 @@ async function attemptIdentification(env: Env, userId: string, key: string, acti
     const parsed = parseJsonObject(text)
     try {
       const identified = identifiedSchema.parse(parsed)
-      await logOpenRouterCall({ db: env.DB, userId, requestedAt, requestedModel: activeModel, model: openRouterModel(body, activeModel), cost: openRouterCost(body), result: text })
+      await logOpenRouterCall({ db, userId, requestedAt, requestedModel: activeModel, model: openRouterModel(body, activeModel), cost: openRouterCost(body), result: text })
       return { outcome: 'identified', identified }
     } catch (error) {
-      await logOpenRouterCall({ db: env.DB, userId, requestedAt, requestedModel: activeModel, model: openRouterModel(body, activeModel), cost: openRouterCost(body), result: text, error: error instanceof Error ? error.message : 'Invalid structured response' })
+      await logOpenRouterCall({ db, userId, requestedAt: requestedAt ?? new Date().toISOString(), requestedModel: activeModel, model: openRouterModel(body, activeModel), cost: openRouterCost(body), result: text, error: error instanceof Error ? error.message : 'Invalid structured response' })
       throw error
     }
   } catch (error) {
-    if (!(error instanceof z.ZodError) && !(error instanceof SyntaxError)) {
-      await logOpenRouterCall({ db: env.DB, userId, requestedAt, requestedModel: activeModel, error: error instanceof Error ? error.message : 'Request failed' })
+    if (error instanceof OpenRouterRequestError && error.kind === 'http') {
+      return { outcome: 'http-error', status: error.status ?? 0 }
+    }
+    if (error instanceof OpenRouterRequestError) {
+      console.warn('OpenRouter record photo model did not return usable metadata', { model: activeModel, reason: error.kind })
+      return { outcome: 'unusable' }
     }
     console.warn('OpenRouter record photo model did not return usable metadata', { model: activeModel, reason: error instanceof Error ? error.name : 'unknown' })
     return { outcome: 'unusable' }
@@ -128,12 +122,12 @@ function photoFailure(finalStatus: number | undefined, fallbackModel: string): n
   return fail(502, 'OpenRouter could not read an artist and album title from this photo. Try a clearer photo.')
 }
 
-export async function identifyRecordPhoto(env: Env, userId: string, key: string, image: string): Promise<Identified> {
+export async function identifyRecordPhoto(env: Env, db: Database, userId: string, key: string, image: string): Promise<Identified> {
   const model = env.OPENROUTER_VISION_MODEL || 'openai/gpt-6-luna'
   const fallbackModel = env.OPENROUTER_VISION_FALLBACK_MODEL || 'z-ai/glm-5.3-flash:tee'
   let finalStatus: number | undefined
   for (const activeModel of [...new Set([model, fallbackModel])]) {
-    const attempt = await attemptIdentification(env, userId, key, activeModel, image)
+    const attempt = await attemptIdentification(env, db, userId, key, activeModel, image)
     if (attempt.outcome === 'identified') return attempt.identified
     if (attempt.outcome === 'http-error') {
       finalStatus = attempt.status

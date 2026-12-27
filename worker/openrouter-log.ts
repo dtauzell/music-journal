@@ -1,5 +1,7 @@
+import type { Database } from './database'
+
 type LogCall = {
-  db: D1Database
+  db: Database
   userId: string
   requestedAt: string
   requestedModel: string
@@ -11,8 +13,16 @@ type LogCall = {
 
 export async function logOpenRouterCall(call: LogCall) {
   try {
-    await call.db.prepare('INSERT INTO openrouter_calls (id,user_id,requested_at,model,requested_model,cost,result,error) VALUES (?,?,?,?,?,?,?,?)')
-      .bind(crypto.randomUUID(),call.userId,call.requestedAt,(call.model||call.requestedModel).slice(0,200),call.requestedModel.slice(0,200),Number.isFinite(call.cost)?call.cost:null,(call.result||'').slice(0,8000),(call.error||'').slice(0,2000)).run()
+    await call.db.openRouter().log({
+      id: crypto.randomUUID(),
+      userId: call.userId,
+      requestedAt: call.requestedAt,
+      requestedModel: call.requestedModel,
+      model: call.model,
+      cost: call.cost,
+      result: call.result,
+      error: call.error
+    })
   } catch (error) {
     console.error('Could not save OpenRouter request log', error instanceof Error ? error.message : 'unknown error')
   }
