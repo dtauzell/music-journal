@@ -32,11 +32,13 @@ async function pickAlbums() {
 }
 
 const yearAlbums = ref<(Entry & { year: string | null })[]>([])
-type RecordItem = { id:string; discogs_id:number|null; review_id:string|null; artist:string; title:string; label:string; catalog_number:string; barcode:string; year:number|null; country:string; format:string; cover_url:string; media_condition:string; sleeve_condition:string; notes:string; added_at:string }
-const records = ref<RecordItem[]>([]), recordQuery = ref(''), recordError = ref(''), recordBusy = ref(false)
+type RecordItem = { id:string; discogs_id:number|null; review_id:string|null; artist:string; title:string; label:string; catalog_number:string; barcode:string; year:number|null; country:string; format:string; genre:string; cover_url:string; media_condition:string; sleeve_condition:string; notes:string; added_at:string }
+const records = ref<RecordItem[]>([]), recordQuery = ref(''), recordGenre = ref(''), recordGenres = ref<string[]>([]), recordError = ref(''), recordBusy = ref(false)
 const removedRecord = ref<RecordItem|null>(null)
 const recordAddedPrompt=ref<RecordItem|null>(null), reviewRecordId=ref<string|null>(null)
-const recordSort=ref<'artist'|'title'|'year'|'added'>('artist'), recordLayout=ref<'grid'|'list'>('grid')
+const recordSort=ref<'artist'|'title'|'year'|'added'|'genre'>('artist'), recordLayout=ref<'grid'|'list'>('grid')
+const recordArtworkSize = ref(localStorage.getItem('record-artwork-size') === 'small' ? 'small' : 'large')
+watch(recordArtworkSize, size => localStorage.setItem('record-artwork-size', size))
 const confirmingRecordId=ref<string|null>(null), sessionAdded=ref(0)
 let recordSearchTimer:ReturnType<typeof setTimeout>|undefined
 const sortedRecords=computed(()=>{
@@ -44,21 +46,31 @@ const sortedRecords=computed(()=>{
   if(recordSort.value==='title') list.sort((a,b)=>collator.compare(a.title,b.title)||collator.compare(a.artist,b.artist))
   else if(recordSort.value==='year') list.sort((a,b)=>(b.year??0)-(a.year??0)||collator.compare(a.title,b.title))
   else if(recordSort.value==='added') list.sort((a,b)=>(b.added_at||'').localeCompare(a.added_at||''))
+  else if(recordSort.value==='genre') list.sort((a,b)=>{
+    const ag=a.genre.trim(), bg=b.genre.trim()
+    if(!ag&&bg) return 1
+    if(ag&&!bg) return -1
+    return collator.compare(ag,bg)||collator.compare(a.artist,b.artist)||collator.compare(a.title,b.title)
+  })
   else list.sort((a,b)=>collator.compare(a.artist,b.artist)||collator.compare(a.title,b.title))
   return list
 })
 function recordSubtitle(record:RecordItem) { return [record.label,record.catalog_number,record.country,record.format].filter(Boolean).join(' · ') }
 function recordConditionLine(record:RecordItem) { return [record.media_condition&&`Media ${record.media_condition}`,record.sleeve_condition&&`Sleeve ${record.sleeve_condition}`,record.notes].filter(Boolean).join(' · ') }
 function queueRecordSearch() { clearTimeout(recordSearchTimer); recordSearchTimer=setTimeout(()=>void loadRecords(),250) }
-type AppleRecordCandidate = { title:string; artist:string; cover_url:string }
+type AppleRecordCandidate = { title:string; artist:string; cover_url:string; genre:string }
 const appleRecordQuery=ref(''), appleRecordResults=ref<AppleRecordCandidate[]>([]), appleRecordBusy=ref(false), appleRecordMessage=ref('')
 const photoInput=ref<HTMLInputElement>(), photoBusy=ref(false)
 const recordTab=ref<'identify'|'manual'>('identify')
-const recordDraft = reactive({ artist:'', title:'', label:'', catalog_number:'', barcode:'', year:null as number|null, country:'', format:'Vinyl', cover_url:'', media_condition:'', sleeve_condition:'', notes:'' })
+const recordDraft = reactive({ artist:'', title:'', label:'', catalog_number:'', barcode:'', year:null as number|null, country:'', format:'Vinyl', genre:'', cover_url:'', media_condition:'', sleeve_condition:'', notes:'' })
 const editingRecord = ref<string|null>(null)
 async function loadRecords() {
   recordBusy.value=true; recordError.value=''
-  try { records.value=(await api<{records:RecordItem[]}>(`/api/records?q=${encodeURIComponent(recordQuery.value)}`)).records }
+  try {
+    const data=await api<{records:RecordItem[]; genres?:string[]}>(`/api/records?${new URLSearchParams({q:recordQuery.value,genre:recordGenre.value})}`)
+    records.value=data.records
+    recordGenres.value=data.genres||[]
+  }
   catch(e) { recordError.value=recordFailure(e,'Could not load your collection. Check your connection and try again.') }
   finally { recordBusy.value=false }
 }
@@ -71,7 +83,7 @@ function recordFailure(cause:unknown,fallback:string) {
   return fallback
 }
 function openRecords() { view.value='records'; recordTab.value='identify'; sessionAdded.value=0; resetIdentify(); void loadRecords() }
-function newRecord() { editingRecord.value=null; recordTab.value='identify'; Object.assign(recordDraft,{artist:'',title:'',label:'',catalog_number:'',barcode:'',year:null,country:'',format:'Vinyl',cover_url:'',media_condition:'',sleeve_condition:'',notes:''}); resetIdentify() }
+function newRecord() { editingRecord.value=null; recordTab.value='identify'; Object.assign(recordDraft,{artist:'',title:'',label:'',catalog_number:'',barcode:'',year:null,country:'',format:'Vinyl',genre:'',cover_url:'',media_condition:'',sleeve_condition:'',notes:''}); resetIdentify() }
 function selectIdentifyTab() { editingRecord.value=null; recordTab.value='identify' }
 function selectManualTab() { resetIdentify(); recordTab.value='manual' }
 function editRecord(record:RecordItem) { resetIdentify(); editingRecord.value=record.id; recordTab.value='manual'; Object.assign(recordDraft,record) }
@@ -105,7 +117,7 @@ async function undoRecordDeletion() {
   if(!record||recordBusy.value) return
   recordBusy.value=true; recordError.value=''
   try {
-    const restored=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({discogs_id:record.discogs_id,artist:record.artist,title:record.title,label:record.label,catalog_number:record.catalog_number,barcode:record.barcode,year:record.year,country:record.country,format:record.format,cover_url:record.cover_url,media_condition:record.media_condition,sleeve_condition:record.sleeve_condition,notes:record.notes})})
+    const restored=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({discogs_id:record.discogs_id,artist:record.artist,title:record.title,label:record.label,catalog_number:record.catalog_number,barcode:record.barcode,year:record.year,country:record.country,format:record.format,genre:record.genre,cover_url:record.cover_url,media_condition:record.media_condition,sleeve_condition:record.sleeve_condition,notes:record.notes})})
     if(record.review_id) await api(`/api/records/${restored.record.id}/review`,{method:'PUT',body:JSON.stringify({entry_id:record.review_id})})
     removedRecord.value=null
     await loadRecords()
@@ -127,10 +139,10 @@ async function searchAppleRecords(query=appleRecordQuery.value):Promise<boolean>
       const response=await fetch(appleSearchUrl(q,'album'),{credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(8000)})
       if(!response.ok) throw new Error(`Apple’s catalog returned HTTP ${response.status}.`)
       const data=await response.json() as {results:AppleResult[]}
-      candidates=data.results.filter(item=>item.collectionName&&item.artistName).map(item=>({title:item.collectionName,artist:item.artistName,cover_url:item.artworkUrl100?.replace('100x100bb','600x600bb')||''}))
+      candidates=data.results.filter(item=>item.collectionName&&item.artistName).map(item=>({title:item.collectionName,artist:item.artistName,cover_url:item.artworkUrl100?.replace('100x100bb','600x600bb')||'',genre:item.primaryGenreName||''}))
     } catch {
       const data=await api<{results:Entry[]}>(`/api/search?${new URLSearchParams({q,kind:'album'})}`)
-      candidates=data.results.map(item=>({title:item.title,artist:item.artist,cover_url:item.artwork_url}))
+      candidates=data.results.map(item=>({title:item.title,artist:item.artist,cover_url:item.artwork_url,genre:item.genre||''}))
     }
     appleRecordResults.value=candidates
     appleRecordMessage.value=appleRecordResults.value.length?`Found ${appleRecordResults.value.length} albums. Choose one to add it; pressing details can be filled in later.`:'No albums found. Try another search or add the record manually.'
@@ -182,7 +194,7 @@ async function identifyRecordPhoto(event:Event) {
 async function chooseAppleRecord(candidate:AppleRecordCandidate) {
   recordBusy.value=true; recordError.value=''
   try {
-    const result=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist,title:candidate.title,cover_url:candidate.cover_url,format:'Vinyl'})})
+    const result=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist,title:candidate.title,cover_url:candidate.cover_url,format:'Vinyl',genre:candidate.genre||''})})
     await loadRecords(); sessionAdded.value++; recordAddedPrompt.value=result.record; newRecord()
   } catch(error) { recordError.value=recordFailure(error,'Could not add this record. Try again or add it manually.') }
   finally { recordBusy.value=false }
@@ -285,7 +297,7 @@ async function restoreDraft() {
     }
   } catch { sessionStorage.removeItem('journal-draft') }
 }
-function clearPrivateState() { yearsVersion++; yearAlbums.value=[]; loadingYears.value=false; yearsError.value=''; picksVersion++; albumPicks.value=[]; loadingPicks.value=false; picksError.value=''; metadataNeeded=true; requestVersion++; searchVersion++; Object.assign(stats,{total:0,albums:0,songs:0,with_notes:0}); query.value=''; heartedOnly.value=false; kind.value=''; genre.value=''; genres.value=[]; page.value=1; user.value=null; entries.value=[]; accounts.value=[]; audit.value=[]; records.value=[]; recordError.value=''; removedRecord.value=null; recordAddedPrompt.value=null; reviewRecordId.value=null; Object.assign(draft,fresh()); dialog.value?.close() }
+function clearPrivateState() { yearsVersion++; yearAlbums.value=[]; loadingYears.value=false; yearsError.value=''; picksVersion++; albumPicks.value=[]; loadingPicks.value=false; picksError.value=''; metadataNeeded=true; requestVersion++; searchVersion++; Object.assign(stats,{total:0,albums:0,songs:0,with_notes:0}); query.value=''; heartedOnly.value=false; kind.value=''; genre.value=''; genres.value=[]; page.value=1; user.value=null; entries.value=[]; accounts.value=[]; audit.value=[]; records.value=[]; recordQuery.value=''; recordGenre.value=''; recordGenres.value=[]; recordError.value=''; removedRecord.value=null; recordAddedPrompt.value=null; reviewRecordId.value=null; Object.assign(draft,fresh()); dialog.value?.close() }
 async function api<T = any>(path:string, options:RequestInit = {}):Promise<T> {
   const response = await fetch(path,{...options,headers:{'Content-Type':'application/json',...(user.value ? {'X-Journal-User':user.value.id} : {}),...options.headers}})
   const data = await response.json()
@@ -539,7 +551,9 @@ function exportData() { window.location.assign('/api/export') }
           <form class="record-form" @submit.prevent="saveRecord">
             <label>Artist<input v-model="recordDraft.artist" required maxlength="300"></label>
             <label>Title<input v-model="recordDraft.title" required maxlength="300"></label>
+            <label>Genre<input v-model="recordDraft.genre" list="known-record-genres" maxlength="100" placeholder="e.g. Jazz"></label>
             <label class="record-notes">Notes (optional)<textarea v-model="recordDraft.notes" rows="3" maxlength="50000"></textarea></label>
+            <datalist id="known-record-genres"><option v-for="g in recordGenres" :key="g" :value="g"/></datalist>
             <details class="record-extra-fields" :open="Boolean(editingRecord)">
               <summary>Optional details and condition</summary>
               <div class="record-extra-grid">
@@ -592,23 +606,31 @@ function exportData() { window.location.assign('/api/export') }
               <select v-model="recordSort" aria-label="Sort records">
                 <option value="artist">Artist A–Z</option>
                 <option value="title">Title A–Z</option>
+                <option value="genre">Genre A–Z</option>
                 <option value="year">Year: newest</option>
                 <option value="added">Recently added</option>
               </select>
-              <div class="view-toggle">
-                <button class="icon-button" :class="{selected:recordLayout==='grid'}" :aria-pressed="recordLayout==='grid'" aria-label="Record grid view" @click="recordLayout='grid'"><Icon name="grid" :size="17"/></button>
-                <button class="icon-button" :class="{selected:recordLayout==='list'}" :aria-pressed="recordLayout==='list'" aria-label="Record list view" @click="recordLayout='list'"><Icon name="list" :size="19"/></button>
-              </div>
+              <details class="library-more">
+                <summary>More</summary>
+                <div class="library-more-panel">
+                  <label>Genre<select v-model="recordGenre" @change="loadRecords"><option value="">All genres</option><option v-for="g in recordGenres" :key="g" :value="g">{{ g }}</option></select></label>
+                  <label v-if="recordLayout==='grid'">Cover size<select v-model="recordArtworkSize"><option value="small">Small</option><option value="large">Large</option></select></label>
+                  <div class="view-toggle" aria-label="Record layout">
+                    <button class="icon-button" :class="{selected:recordLayout==='grid'}" :aria-pressed="recordLayout==='grid'" aria-label="Record grid view" @click="recordLayout='grid'"><Icon name="grid" :size="17"/></button>
+                    <button class="icon-button" :class="{selected:recordLayout==='list'}" :aria-pressed="recordLayout==='list'" aria-label="Record list view" @click="recordLayout='list'"><Icon name="list" :size="19"/></button>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
           <p v-if="recordBusy && !records.length" class="muted">Loading records…</p>
           <div v-else-if="!records.length" class="empty-state"><h2>No records yet.</h2><p>Search Apple Music for an album or add a record manually.</p></div>
-          <div v-else-if="recordLayout==='grid'" class="music-grid record-grid">
+          <div v-else-if="recordLayout==='grid'" :class="['music-grid','record-grid',{ 'small-covers':recordArtworkSize==='small' }]">
             <article v-for="record in sortedRecords" :key="record.id" class="record-card">
               <button class="cover-button" :aria-label="`Edit ${record.title}`" @click="editRecord(record)"><Cover :url="record.cover_url" :title="record.title" :artist="record.artist"/><span class="cover-edit"><Icon name="edit" :size="16"/>Edit record</span></button>
               <div class="record-card-copy">
                 <strong>{{ record.title }}</strong>
-                <span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template></span>
+                <span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template><template v-if="record.genre"> · {{ record.genre }}</template></span>
                 <small>{{ recordSubtitle(record) }}</small>
                 <p v-if="recordConditionLine(record)" class="record-card-details">{{ recordConditionLine(record) }}</p>
                 <footer>
@@ -632,7 +654,7 @@ function exportData() { window.location.assign('/api/export') }
           <div v-else class="record-rows">
             <article v-for="record in sortedRecords" :key="record.id" class="record-row">
               <div class="record-thumb"><img v-if="record.cover_url" :src="record.cover_url" :alt="`${record.title} cover`"><Icon v-else name="disc" :size="28"/></div>
-              <div class="record-copy"><strong>{{ record.title }}</strong><span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template></span><small>{{ recordSubtitle(record) }}</small><small v-if="recordConditionLine(record)">{{ recordConditionLine(record) }}</small></div>
+              <div class="record-copy"><strong>{{ record.title }}</strong><span>{{ record.artist }}<template v-if="record.year"> · {{ record.year }}</template><template v-if="record.genre"> · {{ record.genre }}</template></span><small>{{ recordSubtitle(record) }}</small><small v-if="recordConditionLine(record)">{{ recordConditionLine(record) }}</small></div>
               <template v-if="confirmingRecordId===record.id">
                 <span class="confirm-label">Remove?</span>
                 <button class="secondary" @click="confirmingRecordId=null">Cancel</button>

@@ -9,6 +9,7 @@ const recordSchema = z.object({
   label: z.string().trim().max(300).default(''), catalog_number: z.string().trim().max(100).default(''),
   barcode: z.string().trim().max(32).default(''), year: z.number().int().min(1800).max(2200).nullable().default(null),
   country: z.string().trim().max(100).default(''), format: z.string().trim().max(100).default('Vinyl'),
+  genre: z.string().trim().max(100).default(''),
   cover_url: z.string().max(2048).default('').refine(v => !v || /^https:\/\//i.test(v), 'Use an HTTPS cover URL'),
   media_condition: z.string().trim().max(100).default(''), sleeve_condition: z.string().trim().max(100).default(''), notes: z.string().max(50000).default(''),
   discogs_id: z.number().int().positive().nullable().default(null)
@@ -16,27 +17,40 @@ const recordSchema = z.object({
 type RecordInput = z.infer<typeof recordSchema>
 
 function recordValues(data: RecordInput) {
-  return [data.discogs_id, data.artist, data.title, data.label, data.catalog_number, data.barcode, data.year, data.country, data.format, data.cover_url, data.media_condition, data.sleeve_condition, data.notes]
+  return [data.discogs_id, data.artist, data.title, data.label, data.catalog_number, data.barcode, data.year, data.country, data.format, data.genre, data.cover_url, data.media_condition, data.sleeve_condition, data.notes]
 }
 
 export function registerRecordRoutes(app: App) {
   app.get('/api/records', async c => {
+    const userId = c.get('user').id
     const q = (c.req.query('q') || '').trim().slice(0, 200)
-    const rows = await c.env.DB.prepare(`SELECT * FROM records WHERE user_id=? AND (?='' OR artist LIKE ? OR title LIKE ? OR label LIKE ? OR catalog_number LIKE ?) ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, added_at DESC`)
-      .bind(c.get('user').id, q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`).all()
-    return c.json({ records: rows.results })
+    const genre = (c.req.query('genre') || '').trim().slice(0, 100)
+    const conditions = ['user_id=?', "(?='' OR artist LIKE ? OR title LIKE ? OR label LIKE ? OR catalog_number LIKE ?)"]
+    const parameters: (string | number)[] = [userId, q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`]
+    if (genre) {
+      conditions.push('genre = ? COLLATE NOCASE')
+      parameters.push(genre)
+    }
+    const [rows, genreRows] = await c.env.DB.batch([
+      c.env.DB.prepare(`SELECT * FROM records WHERE ${conditions.join(' AND ')} ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, added_at DESC`).bind(...parameters),
+      c.env.DB.prepare("SELECT DISTINCT genre COLLATE NOCASE AS genre FROM records WHERE user_id=? AND genre != '' ORDER BY genre COLLATE NOCASE").bind(userId)
+    ])
+    return c.json({
+      records: rows.results,
+      genres: (genreRows.results as { genre: string }[]).map(row => row.genre)
+    })
   })
 
   app.post('/api/records', async c => {
     const data = recordSchema.parse(await c.req.json()), stamp = now(), recordId = id(), userId = c.get('user').id
-    const record = await c.env.DB.prepare('INSERT INTO records (id,user_id,discogs_id,artist,title,label,catalog_number,barcode,year,country,format,cover_url,media_condition,sleeve_condition,notes,added_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
+    const record = await c.env.DB.prepare('INSERT INTO records (id,user_id,discogs_id,artist,title,label,catalog_number,barcode,year,country,format,genre,cover_url,media_condition,sleeve_condition,notes,added_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
       .bind(recordId, userId, ...recordValues(data), stamp, stamp).first()
     return c.json({ record }, 201)
   })
 
   app.put('/api/records/:id', async c => {
     const data = recordSchema.parse(await c.req.json())
-    const record = await c.env.DB.prepare('UPDATE records SET discogs_id=?,artist=?,title=?,label=?,catalog_number=?,barcode=?,year=?,country=?,format=?,cover_url=?,media_condition=?,sleeve_condition=?,notes=?,updated_at=? WHERE id=? AND user_id=? RETURNING *')
+    const record = await c.env.DB.prepare('UPDATE records SET discogs_id=?,artist=?,title=?,label=?,catalog_number=?,barcode=?,year=?,country=?,format=?,genre=?,cover_url=?,media_condition=?,sleeve_condition=?,notes=?,updated_at=? WHERE id=? AND user_id=? RETURNING *')
       .bind(...recordValues(data), now(), c.req.param('id'), c.get('user').id).first()
     if (!record) fail(404, 'Record not found')
     return c.json({ record })

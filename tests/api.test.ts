@@ -31,9 +31,18 @@ describe('private journal API',()=>{
     expect(bob.calls.map((row:any)=>row.id)).toEqual(['call-bob'])
   })
   it('stores, lists, edits, and deletes records only for their owner',async()=>{
-    const payload={artist:'Nina Simone',title:'Pastel Blues',label:'Philips',catalog_number:'PHS 600-187',barcode:'0077771234567',year:1965,country:'US',format:'Vinyl',cover_url:'https://example.com/pastel.jpg',media_condition:'VG+',sleeve_condition:'VG',notes:'First copy'}
+    const payload={artist:'Nina Simone',title:'Pastel Blues',label:'Philips',catalog_number:'PHS 600-187',barcode:'0077771234567',year:1965,country:'US',format:'Vinyl',genre:'Jazz',cover_url:'https://example.com/pastel.jpg',media_condition:'VG+',sleeve_condition:'VG',notes:'First copy'}
     const created=await call('/api/records','POST',payload,'alice-session');expect(created.status).toBe(201);const {record}=await created.json() as any
-    expect((await (await call('/api/records','GET',undefined,'alice-session')).json() as any).records).toHaveLength(1)
+    expect(record.genre).toBe('Jazz')
+    const listed=await (await call('/api/records','GET',undefined,'alice-session')).json() as any
+    expect(listed.records).toHaveLength(1)
+    expect(listed.genres).toEqual(['Jazz'])
+    const byGenre=await (await call('/api/records?genre=Jazz','GET',undefined,'alice-session')).json() as any
+    expect(byGenre.records).toHaveLength(1)
+    expect(byGenre.genres).toEqual(['Jazz'])
+    const otherGenre=await (await call('/api/records?genre=Rock','GET',undefined,'alice-session')).json() as any
+    expect(otherGenre.records).toHaveLength(0)
+    expect(otherGenre.genres).toEqual(['Jazz'])
     for(const who of ['bob-session','admin-session']){expect((await (await call('/api/records','GET',undefined,who)).json() as any).records).toHaveLength(0);expect((await call(`/api/records/${record.id}`,'PUT',{...payload,notes:'not yours'},who)).status).toBe(404);expect((await call(`/api/records/${record.id}`,'DELETE',undefined,who)).status).toBe(404)}
     const edited=await (await call(`/api/records/${record.id}`,'PUT',{...payload,notes:'Second listen'},'alice-session')).json() as any;expect(edited.record.notes).toBe('Second listen')
     expect((await call(`/api/records/${record.id}`,'DELETE',undefined,'alice-session')).status).toBe(200)
