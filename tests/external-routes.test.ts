@@ -301,6 +301,79 @@ describe('Apple catalog search', () => {
     }] })
   })
 
+  it('fetches square cover artwork from the Apple Music page when the model omits it', async () => {
+    const link = 'https://music.apple.com/us/album/artwork-fetch/777123456?i=777123457'
+    const albumPage = 'https://music.apple.com/us/album/artwork-fetch/777123456'
+    const html = '<html><head><meta property="og:image" content="https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/ab/cd/cover.jpg/1200x630wp-60.jpg"></head></html>'
+    mockOutbound(async request => {
+      const url = new URL(request.url)
+      if (url.hostname === 'itunes.apple.com') return jsonResponse({ error: 'rate limited' }, 429)
+      if (url.hostname === 'openrouter.ai') {
+        return jsonResponse({
+          model: '~deepseek/deepseek-flash-latest',
+          usage: { cost: 0.0033 },
+          choices: [{ finish_reason: 'stop', message: {
+            content: JSON.stringify({ results: [{
+              title: 'Artwork Fetch', artist: 'Cover Artist', album: '', kind: 'song', source_url: link,
+              artwork_url: '', artwork_source_url: ''
+            }] }),
+            annotations: [{ type: 'url_citation', url_citation: {
+              url: link,
+              title: 'Artwork Fetch - Song by Cover Artist - Apple Music',
+              content: 'Artwork Fetch by Cover Artist'
+            } }]
+          } }]
+        })
+      }
+      if (url.hostname === 'music.apple.com') {
+        expect(url.href).toBe(albumPage)
+        expect(request.headers.get('User-Agent')).toBe('Mozilla/5.0 (compatible; MusicJournal/1.0)')
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html' } })
+      }
+      return jsonResponse({}, 500)
+    })
+    const response = await call('/api/search?q=' + encodeURIComponent('Artwork Fetch') + '&kind=song')
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ results: [{
+      kind: 'song', title: 'Artwork Fetch', artist: 'Cover Artist', album: '',
+      artwork_url: 'https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/ab/cd/cover.jpg/600x600bb.jpg',
+      music_url: link, catalog_id: '777123457', notes: '', genre: ''
+    }] })
+    expect(outboundLog.map(line => new URL(line.split(' ')[1]).hostname)).toEqual(['itunes.apple.com', 'openrouter.ai', 'music.apple.com'])
+  })
+
+  it('ignores the generic Apple Music placeholder image', async () => {
+    const link = 'https://music.apple.com/us/album/placeholder-cover/777123458'
+    mockOutbound(async request => {
+      const url = new URL(request.url)
+      if (url.hostname === 'itunes.apple.com') return jsonResponse({ error: 'rate limited' }, 429)
+      if (url.hostname === 'openrouter.ai') {
+        return jsonResponse({
+          model: '~deepseek/deepseek-flash-latest',
+          usage: { cost: 0.001 },
+          choices: [{ finish_reason: 'stop', message: {
+            content: 'not json',
+            annotations: [{ type: 'url_citation', url_citation: {
+              url: link,
+              title: 'Placeholder Cover - Album by Placeholder Artist - Apple Music',
+              content: 'Placeholder Cover by Placeholder Artist'
+            } }]
+          } }]
+        })
+      }
+      if (url.hostname === 'music.apple.com') {
+        return new Response('<meta property="og:image" content="https://music.apple.com/assets/meta/apple-music.png">', { status: 200, headers: { 'Content-Type': 'text/html' } })
+      }
+      return jsonResponse({}, 500)
+    })
+    const response = await call('/api/search?q=' + encodeURIComponent('Placeholder Cover'))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ results: [{
+      kind: 'album', title: 'Placeholder Cover', artist: 'Placeholder Artist', album: 'Placeholder Cover',
+      artwork_url: '', music_url: link, catalog_id: '777123458', notes: '', genre: ''
+    }] })
+  })
+
   it('uses verified Apple citation titles when the web model omits JSON', async () => {
     const link = 'https://music.apple.com/us/album/citation-only/555000111'
     mockOutbound(async request => {

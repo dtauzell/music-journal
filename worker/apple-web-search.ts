@@ -2,13 +2,15 @@ import { z } from 'zod'
 import { appleMusicReference, type AppleReference } from '../shared/apple-catalog'
 import { logOpenRouterCall, openRouterCost, openRouterModel } from './openrouter-log'
 
+const blankToUndefined = (value: unknown) => typeof value === 'string' && value.trim() === '' ? undefined : value
+
 const metadataSchema = z.object({
   title: z.string().trim().min(1).max(300),
   artist: z.string().trim().min(1).max(300),
-  album: z.string().trim().max(300).optional(),
-  source_url: z.string().url().max(2048).optional(),
-  artwork_source_url: z.string().url().max(2048).nullish(),
-  artwork_url: z.string().trim().max(2048).nullish()
+  album: z.preprocess(blankToUndefined, z.string().trim().max(300).nullish()),
+  source_url: z.preprocess(blankToUndefined, z.string().url().max(2048).optional()),
+  artwork_source_url: z.preprocess(blankToUndefined, z.string().url().max(2048).nullish()),
+  artwork_url: z.preprocess(blankToUndefined, z.string().trim().max(2048).nullish())
 })
 const citationSchema = z.object({
   url: z.string(),
@@ -38,15 +40,59 @@ const artworkHosts = ['i.scdn.co', 'coverartarchive.org']
 function coverUrl(metadata: Metadata | undefined): string {
   if (!metadata?.artwork_url) return ''
   try {
-    const image = new URL(metadata.artwork_url)
+    let raw = metadata.artwork_url.trim()
+    if (raw.startsWith('//')) raw = 'https:' + raw
+    else if (raw.startsWith('http://')) raw = 'https://' + raw.slice('http://'.length)
+    const image = new URL(raw)
     if (image.protocol !== 'https:' || image.port || image.username || image.password) return ''
-    if (image.hostname.endsWith('.mzstatic.com')) return image.href
+    if (image.hostname === 'mzstatic.com' || image.hostname.endsWith('.mzstatic.com')) return image.href
     if (!metadata.artwork_source_url) return ''
     const source = new URL(metadata.artwork_source_url)
     if (source.protocol === 'https:' && artworkPages.includes(source.hostname) && artworkHosts.includes(image.hostname)) {
       return image.href
     }
   } catch { /* Skip malformed image metadata. */ }
+  return ''
+}
+
+// Apple Music album pages expose the cover as og:image; song URLs point at the album page via ?i=.
+async function fetchApplePageArtwork(musicUrl: string): Promise<string> {
+  try {
+    const url = new URL(musicUrl)
+    if (url.protocol !== 'https:' || url.hostname !== 'music.apple.com') return ''
+    url.search = ''
+    url.hash = ''
+    const response = await fetch(url, {
+      headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0 (compatible; MusicJournal/1.0)' },
+      signal: AbortSignal.timeout(5000)
+    })
+    if (!response.ok || !response.body) return ''
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let html = '', received = 0
+    while (received < 120_000) {
+      const { value, done } = await reader.read()
+      if (done) break
+      received += value.byteLength
+      html += decoder.decode(value, { stream: true })
+    }
+    await reader.cancel().catch(() => {})
+    const tag = html.match(/<meta[^>]+property=["']og:image["'][^>]*>/i)?.[0]
+      ?? html.match(/<meta[^>]+content=["'][^"']+["'][^>]+property=["']og:image["'][^>]*>/i)?.[0]
+    const content = tag?.match(/\bcontent=["']([^"']+)["']/i)?.[1]
+    if (!content) return ''
+    const image = new URL(content.replaceAll('&amp;', '&'))
+    if (image.protocol !== 'https:' || image.port || image.username || image.password) return ''
+    if (!(image.hostname === 'mzstatic.com' || image.hostname.endsWith('.mzstatic.com'))) return ''
+    const parts = image.pathname.split('/')
+    const last = parts[parts.length - 1]
+    const extension = last.match(/\.(jpe?g|png|webp)$/i)?.[1]
+    if (extension && /^\d+x\d+[a-z0-9-]*\.(?:jpe?g|png|webp)$/i.test(last)) {
+      parts[parts.length - 1] = `600x600bb.${extension}`
+      image.pathname = parts.join('/')
+    }
+    return image.href
+  } catch { /* Covers are optional; keep the search result without one. */ }
   return ''
 }
 
@@ -252,7 +298,9 @@ export async function searchAppleMusicCatalog(
   }
   if (results.length) {
     await logResult(content)
-    return results
+    return Promise.all(results.map(async result => result.artwork_url ? result : {
+      ...result, artwork_url: await fetchApplePageArtwork(result.music_url)
+    }))
   }
   if (finish_reason === 'length') { await logResult(content, 'OpenRouter cut off its web search response'); throw new AppleWebSearchError('OpenRouter cut off its web search response') }
   if (modelParsed && modelResults.length === 0) {
