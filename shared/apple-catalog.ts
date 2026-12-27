@@ -4,7 +4,9 @@ export function appleEntry(r: AppleResult, kind: string) {
   return ({ kind: kind === 'song' ? 'song' as const : 'album' as const, title: kind === 'song' ? r.trackName || r.collectionName : r.collectionName, artist:r.artistName, album: r.collectionName, artwork_url:r.artworkUrl100?.replace('100x100bb','600x600bb') || '', music_url: (kind === 'song' ? r.trackViewUrl : r.collectionViewUrl) || '', catalog_id:String(kind === 'song' ? r.trackId : r.collectionId), notes:'', genre:r.primaryGenreName || '' })
 }
 
-export function appleMusicReference(input: string) {
+export type AppleReference = { country: string; kind: 'song' | 'album'; id: string; url: string }
+
+export function appleMusicReference(input: string): AppleReference | null {
   let url: URL
   try { url = new URL(input) } catch { return null }
   if (url.protocol !== 'https:' || url.hostname !== 'music.apple.com' || url.port || url.username || url.password) return null
@@ -14,8 +16,6 @@ export function appleMusicReference(input: string) {
   if (track !== null && !/^\d+$/.test(track)) return null
   return { country: path[1].toUpperCase(), kind: track || path[2].toLowerCase() === 'song' ? 'song' : 'album', id: track ?? path[3], url: url.href }
 }
-
-type AppleReference = NonNullable<ReturnType<typeof appleMusicReference>>
 
 export function appleLookupUrl(reference: AppleReference) {
   const url = new URL('https://itunes.apple.com/lookup')

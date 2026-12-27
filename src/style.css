@@ -118,6 +118,8 @@
 .record-card-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .record-card-actions .secondary,.record-card-actions .text-danger{padding:6px 10px;font-size:.72rem}
 .confirm-label{font-size:.72rem;color:#943b2c}
+.record-review-prompt{flex-wrap:wrap}
+.record-review-prompt>span{flex:1 1 220px}
 @media(max-width:520px){.candidate-actions{width:100%;margin-left:0}.candidate-actions .primary,.candidate-actions .secondary{flex:1}.save-details-grid{grid-template-columns:1fr}.record-list-controls{width:100%}}
 
 .library-toolbar { align-items: flex-start; }

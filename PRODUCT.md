@@ -26,7 +26,7 @@ The app is used in a web browser and can be installed as a PWA. It can be run lo
 
 - Add albums and songs from iTunes catalog search or manually; save notes, genre, artwork, Apple Music links, and dates.
 - Search, filter, sort, browse pages, edit, delete, and export the listening library as JSON.
-- Maintain a separate vinyl record collection with Apple Music album search, photo text recognition, manual entry, notes, sorting, and grid/list views. Records are saved by album rather than exact pressing.
+- Maintain a separate vinyl record collection with Apple Music album search, photo text recognition, manual entry, notes, sorting, and grid/list views. Records are saved by album rather than exact pressing, with an option to create a linked album review.
 - Explore album recommendations and musician credits from a saved album.
 - Accounts use email and password. There is no public registration, self-service password change, or email password recovery. Account creation and password resets use a local command-line script; administrators can authorize email addresses in Settings.
 - Journal entries and collection data are scoped to the signed-in account. Administrators cannot read another account’s entries through the app.

@@ -7,7 +7,7 @@ Each account has its own library. People sign in with an email address and passw
 ## What you can do
 
 - Add albums and songs by searching the iTunes catalog or entering them manually.
-- Keep a separate vinyl record collection with Apple Music album search, photo text recognition, or manual entry. Records are saved by album and do not track exact pressings.
+- Keep a separate vinyl record collection with Apple Music album search, photo text recognition, or manual entry. Records are saved by album and do not track exact pressings. Add a linked journal review when you want to write about a record.
 - Keep a note, genre, artwork, Apple Music link, and dates with each entry.
 - Search your library, filter by album or song and genre, sort, and browse pages.
 - Edit or delete entries, and export your library as JSON.

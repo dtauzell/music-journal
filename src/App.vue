@@ -32,9 +32,10 @@ async function pickAlbums() {
 }
 
 const yearAlbums = ref<(Entry & { year: string | null })[]>([])
-type RecordItem = { id:string; discogs_id:number|null; artist:string; title:string; label:string; catalog_number:string; barcode:string; year:number|null; country:string; format:string; cover_url:string; media_condition:string; sleeve_condition:string; notes:string; added_at:string }
+type RecordItem = { id:string; discogs_id:number|null; review_id:string|null; artist:string; title:string; label:string; catalog_number:string; barcode:string; year:number|null; country:string; format:string; cover_url:string; media_condition:string; sleeve_condition:string; notes:string; added_at:string }
 const records = ref<RecordItem[]>([]), recordQuery = ref(''), recordError = ref(''), recordBusy = ref(false)
 const removedRecord = ref<RecordItem|null>(null)
+const recordAddedPrompt=ref<RecordItem|null>(null), reviewRecordId=ref<string|null>(null)
 const recordSort=ref<'artist'|'title'|'year'|'added'>('artist'), recordLayout=ref<'grid'|'list'>('grid')
 const confirmingRecordId=ref<string|null>(null), sessionAdded=ref(0)
 let recordSearchTimer:ReturnType<typeof setTimeout>|undefined
@@ -76,7 +77,13 @@ function selectManualTab() { resetIdentify(); recordTab.value='manual' }
 function editRecord(record:RecordItem) { resetIdentify(); editingRecord.value=record.id; recordTab.value='manual'; Object.assign(recordDraft,record) }
 async function saveRecord() {
   recordBusy.value=true; recordError.value=''
-  try { await api(editingRecord.value?`/api/records/${editingRecord.value}`:'/api/records',{method:editingRecord.value?'PUT':'POST',body:JSON.stringify(recordDraft)}); await loadRecords(); newRecord() }
+  try {
+    const creating=!editingRecord.value
+    const result=await api<{record:RecordItem}>(editingRecord.value?`/api/records/${editingRecord.value}`:'/api/records',{method:creating?'POST':'PUT',body:JSON.stringify(recordDraft)})
+    await loadRecords()
+    if(creating) recordAddedPrompt.value=result.record
+    newRecord()
+  }
   catch(e) { recordError.value=recordFailure(e,'Could not save this record. Check the details and try again; your entries are still here.') }
   finally { recordBusy.value=false }
 }
@@ -98,7 +105,8 @@ async function undoRecordDeletion() {
   if(!record||recordBusy.value) return
   recordBusy.value=true; recordError.value=''
   try {
-    await api('/api/records',{method:'POST',body:JSON.stringify({discogs_id:record.discogs_id,artist:record.artist,title:record.title,label:record.label,catalog_number:record.catalog_number,barcode:record.barcode,year:record.year,country:record.country,format:record.format,cover_url:record.cover_url,media_condition:record.media_condition,sleeve_condition:record.sleeve_condition,notes:record.notes})})
+    const restored=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({discogs_id:record.discogs_id,artist:record.artist,title:record.title,label:record.label,catalog_number:record.catalog_number,barcode:record.barcode,year:record.year,country:record.country,format:record.format,cover_url:record.cover_url,media_condition:record.media_condition,sleeve_condition:record.sleeve_condition,notes:record.notes})})
+    if(record.review_id) await api(`/api/records/${restored.record.id}/review`,{method:'PUT',body:JSON.stringify({entry_id:record.review_id})})
     removedRecord.value=null
     await loadRecords()
     notice.value=`Restored “${record.title}” to your collection.`
@@ -174,10 +182,35 @@ async function identifyRecordPhoto(event:Event) {
 async function chooseAppleRecord(candidate:AppleRecordCandidate) {
   recordBusy.value=true; recordError.value=''
   try {
-    await api('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist,title:candidate.title,cover_url:candidate.cover_url,format:'Vinyl'})})
-    await loadRecords(); sessionAdded.value++; notice.value=`Added “${candidate.title}” to your collection.`; newRecord()
+    const result=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist,title:candidate.title,cover_url:candidate.cover_url,format:'Vinyl'})})
+    await loadRecords(); sessionAdded.value++; recordAddedPrompt.value=result.record; newRecord()
   } catch(error) { recordError.value=recordFailure(error,'Could not add this record. Try again or add it manually.') }
   finally { recordBusy.value=false }
+}
+async function addReviewForRecord(record:RecordItem) {
+  recordAddedPrompt.value=null
+  view.value='library'
+  try {
+    const existing=(await api<{entries:Entry[]}>(`/api/entries?${new URLSearchParams({q:record.title,kind:'album'})}`)).entries
+      .find(entry=>entry.artist.trim().toLocaleLowerCase()===record.artist.trim().toLocaleLowerCase()&&entry.title.trim().toLocaleLowerCase()===record.title.trim().toLocaleLowerCase())
+    await openEditor(existing)
+    if(existing) {
+      reviewRecordId.value=record.id
+      return
+    }
+    Object.assign(draft,fresh(),{kind:'album',title:record.title,artist:record.artist,album:record.title,artwork_url:record.cover_url})
+    manual.value=true
+    reviewRecordId.value=record.id
+    original.value=JSON.stringify(draft)
+  } catch(cause) { error.value=(cause as Error).message }
+}
+async function openRecordReview(record:RecordItem) {
+  if(!record.review_id) return
+  try {
+    const {entry}=await api<{entry:Entry}>(`/api/entries/${record.review_id}`)
+    view.value='library'
+    await openEditor(entry)
+  } catch(cause) { error.value=(cause as Error).message }
 }
 const loadingYears = ref(false)
 const yearsError = ref('')
@@ -252,7 +285,7 @@ async function restoreDraft() {
     }
   } catch { sessionStorage.removeItem('journal-draft') }
 }
-function clearPrivateState() { yearsVersion++; yearAlbums.value=[]; loadingYears.value=false; yearsError.value=''; picksVersion++; albumPicks.value=[]; loadingPicks.value=false; picksError.value=''; metadataNeeded=true; requestVersion++; searchVersion++; Object.assign(stats,{total:0,albums:0,songs:0,with_notes:0}); query.value=''; heartedOnly.value=false; kind.value=''; genre.value=''; genres.value=[]; page.value=1; user.value=null; entries.value=[]; accounts.value=[]; audit.value=[]; records.value=[]; recordError.value=''; removedRecord.value=null; Object.assign(draft,fresh()); dialog.value?.close() }
+function clearPrivateState() { yearsVersion++; yearAlbums.value=[]; loadingYears.value=false; yearsError.value=''; picksVersion++; albumPicks.value=[]; loadingPicks.value=false; picksError.value=''; metadataNeeded=true; requestVersion++; searchVersion++; Object.assign(stats,{total:0,albums:0,songs:0,with_notes:0}); query.value=''; heartedOnly.value=false; kind.value=''; genre.value=''; genres.value=[]; page.value=1; user.value=null; entries.value=[]; accounts.value=[]; audit.value=[]; records.value=[]; recordError.value=''; removedRecord.value=null; recordAddedPrompt.value=null; reviewRecordId.value=null; Object.assign(draft,fresh()); dialog.value?.close() }
 async function api<T = any>(path:string, options:RequestInit = {}):Promise<T> {
   const response = await fetch(path,{...options,headers:{'Content-Type':'application/json',...(user.value ? {'X-Journal-User':user.value.id} : {}),...options.headers}})
   const data = await response.json()
@@ -309,12 +342,13 @@ async function login() { await perform(async()=>{ await api('/auth/login',{metho
 async function logout() { await perform(async()=>{ await api('/auth/logout',{method:'POST'}); clearPrivateState(); notice.value=''; view.value='library' }) }
 const editorVersion = ref(0)
 async function openEditor(entry?:Entry) {
+  reviewRecordId.value=null
   editorVersion.value++
   mode.value=entry?'edit':'new'; Object.assign(draft,fresh(),entry || {}); original.value=JSON.stringify(draft)
   searching.value=false; manual.value=Boolean(entry); search.value=''; results.value=[]; searched.value=false; modalError.value=''; notice.value=''; searchVersion++
   await nextTick(); dialog.value?.showModal()
 }
-function closeEditor() { if(busy.value) return; if(dirty.value && !confirm('Discard your unsaved changes?')) return; dialog.value?.close(); sessionStorage.removeItem('journal-draft'); searchVersion++ }
+function closeEditor() { if(busy.value) return; if(dirty.value && !confirm('Discard your unsaved changes?')) return; dialog.value?.close(); reviewRecordId.value=null; sessionStorage.removeItem('journal-draft'); searchVersion++ }
 const fallbackLink = ref('')
 async function findMusic(useWebSearch = false) {
   if(search.value.trim().length<2) return
@@ -405,7 +439,13 @@ function addManually() {
 }
 async function save() {
   if(busy.value) return; busy.value=true; modalError.value=''
-  try { const result=await api(draft.id?`/api/entries/${draft.id}`:'/api/entries',{method:draft.id?'PUT':'POST',body:JSON.stringify(draft)}); metadataNeeded=true; sessionStorage.removeItem('journal-draft'); dialog.value?.close(); notice.value=mode.value==='edit'?'Your changes are saved.':result.created?'Added to your journal.':'Already in your journal. Your original notes are unchanged.'; await loadLibrary(); if (view.value === 'years') await openYears() }
+  try {
+    const linkReview=Boolean(reviewRecordId.value)
+    const result=await api<{entry:Entry;created?:boolean}>(draft.id?`/api/entries/${draft.id}`:'/api/entries',{method:draft.id?'PUT':'POST',body:JSON.stringify(draft)})
+    if(reviewRecordId.value&&result.entry.id) await api(`/api/records/${reviewRecordId.value}/review`,{method:'PUT',body:JSON.stringify({entry_id:result.entry.id})})
+    reviewRecordId.value=null
+    metadataNeeded=true; sessionStorage.removeItem('journal-draft'); dialog.value?.close(); notice.value=linkReview?mode.value==='edit'?'Your changes are saved and linked to the record.':result.created?'Added to your journal and linked to the record.':'Your existing journal entry is linked to the record.':mode.value==='edit'?'Your changes are saved.':result.created?'Added to your journal.':'Already in your journal. Your original notes are unchanged.'; await loadLibrary(); if (view.value === 'years') await openYears()
+  }
   catch(e) { modalError.value=(e as Error).message }
   finally { busy.value=false }
 }
@@ -534,6 +574,11 @@ function exportData() { window.location.assign('/api/export') }
             </div>
           </div>
         </section>
+        <div v-if="recordAddedPrompt" class="alert success record-review-prompt" role="status">
+          <span>Added “{{ recordAddedPrompt.title }}”. Should I add a review?</span>
+          <button class="secondary" @click="addReviewForRecord(recordAddedPrompt)">Add review</button>
+          <button class="secondary" @click="recordAddedPrompt=null">Not now</button>
+        </div>
         <div v-if="removedRecord" class="alert success record-undo" role="status">
           <span>Removed “{{ removedRecord.title }}”.</span>
           <button class="secondary" :disabled="recordBusy" @click="undoRecordDeletion">Undo</button>
@@ -576,6 +621,7 @@ function exportData() { window.location.assign('/api/export') }
                     </template>
                     <template v-else>
                       <button class="secondary" @click="editRecord(record)">Edit</button>
+                      <button class="secondary" @click="record.review_id?openRecordReview(record):addReviewForRecord(record)">{{ record.review_id?'Open review':'Add review' }}</button>
                       <button class="text-danger" @click="confirmingRecordId=record.id">Delete</button>
                     </template>
                   </div>
@@ -594,6 +640,7 @@ function exportData() { window.location.assign('/api/export') }
               </template>
               <template v-else>
                 <button class="secondary" @click="editRecord(record)">Edit</button>
+                <button class="secondary" @click="record.review_id?openRecordReview(record):addReviewForRecord(record)">{{ record.review_id?'Open review':'Add review' }}</button>
                 <button class="text-danger" @click="confirmingRecordId=record.id">Delete</button>
               </template>
             </article>
