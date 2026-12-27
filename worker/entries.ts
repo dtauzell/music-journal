@@ -98,8 +98,12 @@ export function registerEntryRoutes(app: App) {
   })
 
   app.get('/api/export', async c => {
-    const results = await c.get('db').entries().export(c.get('user').id)
+    const userId = c.get('user').id
+    const [entries, records] = await Promise.all([
+      c.get('db').entries().export(userId),
+      c.get('db').records().export(userId)
+    ])
     c.header('Content-Disposition', 'attachment; filename="music-journal.json"')
-    return c.json({ version: 1, exported_at: now(), entries: results })
+    return c.json({ version: 1, exported_at: now(), entries, records })
   })
 }

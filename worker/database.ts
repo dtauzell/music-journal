@@ -112,6 +112,7 @@ export class Database {
   records() {
     return {
       list: (userId: string, query: string, genre: string) => this.listRecords(userId, query, genre),
+      export: (userId: string) => this.all('SELECT id,discogs_id,artist,title,label,catalog_number,barcode,year,country,format,genre,cover_url,media_condition,sleeve_condition,notes,review_id,added_at,updated_at FROM records WHERE user_id=? ORDER BY added_at,id', [userId]),
       create: (recordId: string, userId: string, values: unknown[], stamp: string) => this.one('INSERT INTO records (id,user_id,discogs_id,artist,title,label,catalog_number,barcode,year,country,format,genre,cover_url,media_condition,sleeve_condition,notes,added_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *',
         [recordId, userId, ...values, stamp, stamp]),
       update: (recordId: string, userId: string, values: unknown[], stamp: string) => this.one('UPDATE records SET discogs_id=?,artist=?,title=?,label=?,catalog_number=?,barcode=?,year=?,country=?,format=?,genre=?,cover_url=?,media_condition=?,sleeve_condition=?,notes=?,updated_at=? WHERE id=? AND user_id=? RETURNING *',

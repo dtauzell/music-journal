@@ -48,6 +48,18 @@ describe('private journal API',()=>{
     expect((await call(`/api/records/${record.id}`,'DELETE',undefined,'alice-session')).status).toBe(200)
     expect((await (await call('/api/records','GET',undefined,'alice-session')).json() as any).records).toHaveLength(0)
   })
+  it('exports journal entries and vinyl records only for the signed-in account', async () => {
+    const payload={artist:'Nina Simone',title:'Pastel Blues',label:'Philips',catalog_number:'PHS 600-187',barcode:'0077771234567',year:1965,country:'US',format:'Vinyl',genre:'Jazz',cover_url:'https://example.com/pastel.jpg',media_condition:'VG+',sleeve_condition:'VG',notes:'First copy'}
+    const {record:owned}=await (await call('/api/records','POST',payload,'alice-session')).json() as any
+    await call('/api/records','POST',{...payload,title:'Other copy'},'bob-session')
+    const alice=await (await call('/api/export','GET',undefined,'alice-session')).json() as any
+    const bob=await (await call('/api/export','GET',undefined,'bob-session')).json() as any
+    expect(alice.records).toHaveLength(1)
+    expect(alice.records[0]).toMatchObject({id:owned.id,artist:'Nina Simone',title:'Pastel Blues',genre:'Jazz',notes:'First copy',review_id:null})
+    expect(bob.records.map((row:any)=>row.title)).toEqual(['Other copy'])
+    const admin=await (await call('/api/export','GET',undefined,'admin-session')).json() as any
+    expect(admin.records).toEqual([])
+  })
   it('validates record fields',async()=>{
     expect((await call('/api/records','POST',{artist:'',title:'Missing artist'},'alice-session')).status).toBe(400)
   })
