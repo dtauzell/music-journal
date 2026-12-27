@@ -206,11 +206,153 @@ describe('Apple catalog search', () => {
     expect(outboundLog).toHaveLength(0)
   })
 
-  it('maps Apple catalog rate limiting to a 502', async () => {
+  it('maps Apple catalog rate limiting to a 502 when web search also fails', async () => {
     mockOutbound(() => jsonResponse({ error: 'rate limited' }, 429))
     const response = await call('/api/search?q=' + encodeURIComponent('rate limited search'))
     expect(response.status).toBe(502)
     expect(await response.json()).toEqual({ error: 'Apple’s catalog returned HTTP 429. Apple is rate limiting lookups. Try again later.' })
+    expect(outboundLog.map(line => new URL(line.split(' ')[1]).hostname)).toEqual(['itunes.apple.com', 'openrouter.ai'])
+  })
+
+  it('falls back to OpenRouter web search for text queries when Apple is rate limited', async () => {
+    const link = 'https://music.apple.com/us/album/jaco-original-soundtrack/1234567890'
+    const openRouterBodies: Array<{ messages: Array<{ role: string; content: string }> }> = []
+    mockOutbound(async request => {
+      const url = new URL(request.url)
+      if (url.hostname === 'itunes.apple.com') return jsonResponse({ error: 'rate limited' }, 429)
+      if (url.hostname === 'openrouter.ai') {
+        expect(request.headers.get('Authorization')).toBe('Bearer test-openrouter-key')
+        openRouterBodies.push(await request.json() as { messages: Array<{ role: string; content: string }> })
+        return jsonResponse({
+          model: '~deepseek/deepseek-flash-latest',
+          usage: { cost: 0.0045 },
+          choices: [{
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({ results: [{
+                title: 'Jaco Original Soundtrack', artist: 'Jaco Pastorius', album: 'Jaco Original Soundtrack',
+                kind: 'album', source_url: link,
+                artwork_url: 'https://is1-ssl.mzstatic.com/image/jaco.jpg', artwork_source_url: null
+              }] }),
+              annotations: [{
+                type: 'url_citation',
+                url_citation: {
+                  url: link,
+                  title: 'Jaco Original Soundtrack - Album by Jaco Pastorius - Apple Music',
+                  content: 'Jaco Original Soundtrack by Jaco Pastorius'
+                }
+              }]
+            }
+          }]
+        })
+      }
+      return jsonResponse({ error: 'unexpected host ' + url.hostname }, 500)
+    })
+    const response = await call('/api/search?q=' + encodeURIComponent('JACO Original Soundtrack') + '&kind=album')
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ results: [{
+      kind: 'album', title: 'Jaco Original Soundtrack', artist: 'Jaco Pastorius', album: 'Jaco Original Soundtrack',
+      artwork_url: 'https://is1-ssl.mzstatic.com/image/jaco.jpg',
+      music_url: link, catalog_id: '1234567890', notes: '', genre: ''
+    }] })
+    expect(outboundLog.map(line => new URL(line.split(' ')[1]).hostname)).toEqual(['itunes.apple.com', 'openrouter.ai'])
+    expect(openRouterBodies).toHaveLength(1)
+    expect(JSON.parse(openRouterBodies[0].messages[1].content)).toEqual({ query: 'JACO Original Soundtrack', kind: 'album' })
+    const logged = await db.prepare('SELECT model, cost, result, error FROM openrouter_calls WHERE user_id=? AND result LIKE ?').bind('alice', '%Jaco Original Soundtrack%').first<{ model: string; cost: number; result: string; error: string }>()
+    expect(logged).toMatchObject({ model: '~deepseek/deepseek-flash-latest', cost: 0.0045, error: '' })
+  })
+
+  it('maps verified web search song citations with album details', async () => {
+    const link = 'https://music.apple.com/us/album/kind-of-blue/1440833098?i=1440833105'
+    mockOutbound(async request => {
+      const url = new URL(request.url)
+      if (url.hostname === 'itunes.apple.com') return jsonResponse({ error: 'rate limited' }, 429)
+      if (url.hostname === 'openrouter.ai') {
+        return jsonResponse({
+          model: '~deepseek/deepseek-flash-latest',
+          usage: { cost: 0.003 },
+          choices: [{
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({ results: [{
+                title: 'So What', artist: 'Miles Davis', album: 'Kind of Blue', kind: 'song', source_url: link,
+                artwork_url: 'https://is1-ssl.mzstatic.com/image/kind-of-blue.jpg'
+              }] }),
+              annotations: [{
+                type: 'url_citation',
+                url_citation: {
+                  url: link,
+                  title: 'So What - Song by Miles Davis - Apple Music',
+                  content: 'So What by Miles Davis from the album Kind of Blue'
+                }
+              }]
+            }
+          }]
+        })
+      }
+      return jsonResponse({}, 500)
+    })
+    const response = await call('/api/search?q=' + encodeURIComponent('So What Miles Davis') + '&kind=song')
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ results: [{
+      kind: 'song', title: 'So What', artist: 'Miles Davis', album: 'Kind of Blue',
+      artwork_url: 'https://is1-ssl.mzstatic.com/image/kind-of-blue.jpg',
+      music_url: link, catalog_id: '1440833105', notes: '', genre: ''
+    }] })
+  })
+
+  it('uses verified Apple citation titles when the web model omits JSON', async () => {
+    const link = 'https://music.apple.com/us/album/citation-only/555000111'
+    mockOutbound(async request => {
+      const url = new URL(request.url)
+      if (url.hostname === 'itunes.apple.com') return jsonResponse({ error: 'rate limited' }, 429)
+      if (url.hostname === 'openrouter.ai') {
+        return jsonResponse({
+          model: '~deepseek/deepseek-flash-latest',
+          usage: { cost: 0.002 },
+          choices: [{ finish_reason: 'stop', message: {
+            content: 'not json',
+            annotations: [{ type: 'url_citation', url_citation: {
+              url: link,
+              title: 'Citation Only Album - Album by Citation Artist - Apple Music',
+              content: 'Citation Only Album by Citation Artist'
+            } }]
+          } }]
+        })
+      }
+      return jsonResponse({}, 500)
+    })
+    const response = await call('/api/search?q=' + encodeURIComponent('Citation Only Album'))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ results: [{
+      kind: 'album', title: 'Citation Only Album', artist: 'Citation Artist', album: 'Citation Only Album',
+      artwork_url: '', music_url: link, catalog_id: '555000111', notes: '', genre: ''
+    }] })
+  })
+
+  it('rejects uncited Apple results from web search fallback', async () => {
+    const link = 'https://music.apple.com/us/album/hallucinated/555000222'
+    mockOutbound(async request => {
+      const url = new URL(request.url)
+      if (url.hostname === 'itunes.apple.com') return jsonResponse({ error: 'rate limited' }, 429)
+      if (url.hostname === 'openrouter.ai') {
+        return jsonResponse({
+          model: '~deepseek/deepseek-flash-latest',
+          usage: { cost: 0.001 },
+          choices: [{ finish_reason: 'stop', message: {
+            content: JSON.stringify({ results: [{
+              title: 'Hallucinated Album', artist: 'Nobody', album: 'Hallucinated Album', kind: 'album', source_url: link,
+              artwork_url: 'https://is1-ssl.mzstatic.com/image/fake.jpg'
+            }] })
+          } }]
+        })
+      }
+      return jsonResponse({}, 500)
+    })
+    const response = await call('/api/search?q=' + encodeURIComponent('Hallucinated Album'))
+    expect(response.status).toBe(502)
+    expect(await response.json()).toEqual({ error: 'Apple’s catalog returned HTTP 429. Apple is rate limiting lookups. Try again later.' })
+    expect(outboundLog).toHaveLength(2)
   })
 })
 

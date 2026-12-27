@@ -2,13 +2,22 @@ import type { Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
 import { appleMusicReference, type AppleReference } from '../shared/apple-catalog'
-import { AppleWebSearchError, searchAppleMusicLink } from './apple-web-search'
+import { AppleWebSearchError, searchAppleMusicCatalog, searchAppleMusicLink } from './apple-web-search'
 import { AppleCatalogError, lookupAppleMusic, searchMusic } from './catalog'
 import { entrySchema, findAlbum, identity, saveEntry, type EntryInput } from './entries'
 import { albumMusicians, musicianAlbums } from './musicbrainz'
 import { RecommendationError, suggestCatalogAlbums } from './recommendations'
 import type { App, AppEnv } from './types'
 import { fail, now } from './util'
+
+function webSearchFailure(error: unknown): string {
+  if (error instanceof Error) {
+    if (['TimeoutError', 'AbortError'].includes(error.name)) return 'OpenRouter web search timed out'
+    if (error instanceof AppleWebSearchError) return error.message
+    if (error instanceof SyntaxError || error instanceof z.ZodError) return 'OpenRouter returned an unexpected web search response'
+  }
+  return 'OpenRouter web search could not complete'
+}
 
 async function lookupViaWeb(c: Context<AppEnv>, link: AppleReference) {
   const key = c.env.OPENROUTER_API_KEY
@@ -31,14 +40,22 @@ async function lookupViaWeb(c: Context<AppEnv>, link: AppleReference) {
     return c.json({ results: [entry] })
   } catch (searchError) {
     if (searchError instanceof HTTPException) throw searchError
-    let status = 'OpenRouter web search could not complete'
-    if (searchError instanceof Error) {
-      if (['TimeoutError', 'AbortError'].includes(searchError.name)) status = 'OpenRouter web search timed out'
-      else if (searchError instanceof AppleWebSearchError) status = searchError.message
-      else if (searchError instanceof SyntaxError || searchError instanceof z.ZodError) status = 'OpenRouter returned an unexpected web search response'
-    }
+    const status = webSearchFailure(searchError)
     console.warn('Apple Music web lookup failed', { status })
     return fail(502, status + '. Choose Add manually to keep the link.')
+  }
+}
+
+async function searchViaWeb(c: Context<AppEnv>, query: string, kind: 'album' | 'song'): Promise<EntryInput[] | null> {
+  const key = c.env.OPENROUTER_API_KEY
+  if (!key) return null
+  try {
+    const results = await searchAppleMusicCatalog(key, c.env.DB, c.get('user').id, query, kind)
+    return results.map(result => entrySchema.parse(result))
+  } catch (searchError) {
+    const status = webSearchFailure(searchError)
+    console.warn('Apple Music web search failed', { status })
+    return null
   }
 }
 
@@ -119,6 +136,10 @@ export function registerDiscoveryRoutes(app: App) {
       if (link && error instanceof AppleCatalogError && error.upstreamStatus === 403) return lookupViaWeb(c, link)
       if (error instanceof AppleCatalogError) {
         console.warn('Apple catalog request failed', { operation: link ? 'lookup' : 'search', message: error.message })
+        if (!link && c.env.OPENROUTER_API_KEY) {
+          const results = await searchViaWeb(c, q, c.req.query('kind') === 'song' ? 'song' : 'album')
+          if (results) return c.json({ results })
+        }
         return fail(502, error.message)
       }
       return fail(502, 'Music search is unavailable. You can still add music manually.')

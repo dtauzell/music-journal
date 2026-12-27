@@ -78,6 +78,8 @@ For local development, set `OPENROUTER_API_KEY` in the ignored `.dev.vars` file 
 npx wrangler secret put OPENROUTER_API_KEY
 ```
 
+When Apple’s catalog search is unavailable or rate limiting the Worker, text searches fall back to OpenRouter web search if `OPENROUTER_API_KEY` is configured. The fallback only returns results backed by Apple Music page citations.
+
 ## Deploy to Cloudflare
 
 Deployment is optional. Running the app locally does not publish it. A deployed instance uses Cloudflare Workers for the application and D1 for data. Before deploying, create a D1 database with `npx wrangler d1 create music-journal` and choose the `workers.dev` address or custom domain for the app.
