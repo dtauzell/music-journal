@@ -1,7 +1,13 @@
-export type AppleResult = { primaryGenreName?: string; wrapperType?: string; collectionId: number; trackId?: number; trackName?: string; collectionName: string; artistName: string; artworkUrl100?: string; collectionViewUrl?: string; trackViewUrl?: string }
+export type AppleResult = { primaryGenreName?: string; wrapperType?: string; collectionId: number; trackId?: number; trackName?: string; collectionName: string; artistName: string; artworkUrl100?: string; collectionViewUrl?: string; trackViewUrl?: string; releaseDate?: string; copyright?: string; trackCount?: number; country?: string }
+
+export function appleYear(r: AppleResult): number | null {
+  const year = Number(r.releaseDate?.slice(0, 4))
+  return Number.isInteger(year) && year >= 1800 && year <= 2200 ? year : null
+}
 
 export function appleEntry(r: AppleResult, kind: string) {
-  return ({ kind: kind === 'song' ? 'song' as const : 'album' as const, title: kind === 'song' ? r.trackName || r.collectionName : r.collectionName, artist:r.artistName, album: r.collectionName, artwork_url:r.artworkUrl100?.replace('100x100bb','600x600bb') || '', music_url: (kind === 'song' ? r.trackViewUrl : r.collectionViewUrl) || '', catalog_id:String(kind === 'song' ? r.trackId : r.collectionId), notes:'', genre:r.primaryGenreName || '' })
+  const year = appleYear(r)
+  return ({ kind: kind === 'song' ? 'song' as const : 'album' as const, title: kind === 'song' ? r.trackName || r.collectionName : r.collectionName, artist:r.artistName, album: r.collectionName, artwork_url:r.artworkUrl100?.replace('100x100bb','600x600bb') || '', music_url: (kind === 'song' ? r.trackViewUrl : r.collectionViewUrl) || '', catalog_id:String(kind === 'song' ? r.trackId : r.collectionId), notes:'', genre:r.primaryGenreName || '', ...(year ? { year } : {}) })
 }
 
 export type AppleReference = { country: string; kind: 'song' | 'album'; id: string; url: string }

@@ -46,12 +46,15 @@ async function lookupViaWeb(c: Context<AppEnv>, link: AppleReference) {
   }
 }
 
-async function searchViaWeb(c: Context<AppEnv>, query: string, kind: 'album' | 'song'): Promise<EntryInput[] | null> {
+async function searchViaWeb(c: Context<AppEnv>, query: string, kind: 'album' | 'song'): Promise<(EntryInput & { year?: number })[] | null> {
   const key = c.env.OPENROUTER_API_KEY
   if (!key) return null
   try {
     const results = await searchAppleMusicCatalog(key, c.env.DB, c.get('user').id, query, kind)
-    return results.map(result => entrySchema.parse(result))
+    return results.map(result => {
+      const entry = entrySchema.parse(result)
+      return result.year ? { ...entry, year: result.year } : entry
+    })
   } catch (searchError) {
     const status = webSearchFailure(searchError)
     console.warn('Apple Music web search failed', { status })

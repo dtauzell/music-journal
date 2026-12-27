@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { appleEntry, appleSearchUrl, type AppleResult, appleLookupUrl, appleMusicReference, exactAppleEntry } from '../shared/apple-catalog'
+import { appleEntry, appleYear, appleSearchUrl, type AppleResult, appleLookupUrl, appleMusicReference, exactAppleEntry } from '../shared/apple-catalog'
 import Icon from './Icon.vue'
 import Cover from './Cover.vue'
 import MusicDiscovery from './MusicDiscovery.vue'
@@ -58,7 +58,7 @@ const sortedRecords=computed(()=>{
 function recordSubtitle(record:RecordItem) { return [record.label,record.catalog_number,record.country,record.format].filter(Boolean).join(' · ') }
 function recordConditionLine(record:RecordItem) { return [record.media_condition&&`Media ${record.media_condition}`,record.sleeve_condition&&`Sleeve ${record.sleeve_condition}`,record.notes].filter(Boolean).join(' · ') }
 function queueRecordSearch() { clearTimeout(recordSearchTimer); recordSearchTimer=setTimeout(()=>void loadRecords(),250) }
-type AppleRecordCandidate = { title:string; artist:string; cover_url:string; genre:string }
+type AppleRecordCandidate = { title:string; artist:string; cover_url:string; genre:string; year:number|null }
 const appleRecordQuery=ref(''), appleRecordResults=ref<AppleRecordCandidate[]>([]), appleRecordBusy=ref(false), appleRecordMessage=ref('')
 const photoInput=ref<HTMLInputElement>(), photoBusy=ref(false)
 const recordTab=ref<'identify'|'manual'>('identify')
@@ -139,13 +139,13 @@ async function searchAppleRecords(query=appleRecordQuery.value):Promise<boolean>
       const response=await fetch(appleSearchUrl(q,'album'),{credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(8000)})
       if(!response.ok) throw new Error(`Apple’s catalog returned HTTP ${response.status}.`)
       const data=await response.json() as {results:AppleResult[]}
-      candidates=data.results.filter(item=>item.collectionName&&item.artistName).map(item=>({title:item.collectionName,artist:item.artistName,cover_url:item.artworkUrl100?.replace('100x100bb','600x600bb')||'',genre:item.primaryGenreName||''}))
+      candidates=data.results.filter(item=>item.collectionName&&item.artistName).map(item=>({title:item.collectionName,artist:item.artistName,cover_url:item.artworkUrl100?.replace('100x100bb','600x600bb')||'',genre:item.primaryGenreName||'',year:appleYear(item)}))
     } catch {
-      const data=await api<{results:Entry[]}>(`/api/search?${new URLSearchParams({q,kind:'album'})}`)
-      candidates=data.results.map(item=>({title:item.title,artist:item.artist,cover_url:item.artwork_url,genre:item.genre||''}))
+      const data=await api<{results:(Entry & { year?:number|null })[]}>(`/api/search?${new URLSearchParams({q,kind:'album'})}`)
+      candidates=data.results.map(item=>({title:item.title,artist:item.artist,cover_url:item.artwork_url,genre:item.genre||'',year:typeof item.year==='number'?item.year:null}))
     }
     appleRecordResults.value=candidates
-    appleRecordMessage.value=appleRecordResults.value.length?`Found ${appleRecordResults.value.length} albums. Choose one to add it; pressing details can be filled in later.`:'No albums found. Try another search or add the record manually.'
+    appleRecordMessage.value=appleRecordResults.value.length?`Found ${appleRecordResults.value.length} albums. Choose one to add it; genre and year are included when Apple provides them, and pressing details can be filled in later.`:'No albums found. Try another search or add the record manually.'
     return appleRecordResults.value.length>0
   } catch(error) {
     appleRecordMessage.value='Apple Music search is unavailable right now. Try again or add the record manually.'
@@ -194,7 +194,7 @@ async function identifyRecordPhoto(event:Event) {
 async function chooseAppleRecord(candidate:AppleRecordCandidate) {
   recordBusy.value=true; recordError.value=''
   try {
-    const result=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist,title:candidate.title,cover_url:candidate.cover_url,format:'Vinyl',genre:candidate.genre||''})})
+    const result=await api<{record:RecordItem}>('/api/records',{method:'POST',body:JSON.stringify({artist:candidate.artist,title:candidate.title,cover_url:candidate.cover_url,format:'Vinyl',genre:candidate.genre||'',year:candidate.year})})
     await loadRecords(); sessionAdded.value++; recordAddedPrompt.value=result.record; newRecord()
   } catch(error) { recordError.value=recordFailure(error,'Could not add this record. Try again or add it manually.') }
   finally { recordBusy.value=false }
@@ -582,7 +582,7 @@ function exportData() { window.location.assign('/api/export') }
             <div v-if="appleRecordResults.length" class="apple-record-results">
               <article v-for="candidate in appleRecordResults" :key="candidate.artist+'|'+candidate.title" class="apple-record-candidate">
                 <div class="record-thumb"><img v-if="candidate.cover_url" :src="candidate.cover_url" :alt="`${candidate.title} cover`"><Icon v-else name="disc" :size="28"/></div>
-                <div class="record-copy"><strong>{{ candidate.title }}</strong><span>{{ candidate.artist }}</span></div>
+                <div class="record-copy"><strong>{{ candidate.title }}</strong><span>{{ candidate.artist }}<template v-if="candidate.year"> · {{ candidate.year }}</template><template v-if="candidate.genre"> · {{ candidate.genre }}</template></span></div>
                 <button class="primary" :disabled="recordBusy" @click="chooseAppleRecord(candidate)">{{ recordBusy?'Adding…':'Add record' }}</button>
               </article>
             </div>

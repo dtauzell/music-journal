@@ -96,7 +96,7 @@ describe('Apple catalog search', () => {
         wrapperType: 'collection', collectionId: 1440833098, collectionName: 'Kind of Blue', artistName: 'Miles Davis',
         artworkUrl100: 'https://is1-ssl.mzstatic.com/image/100x100bb.jpg',
         collectionViewUrl: 'https://music.apple.com/us/album/kind-of-blue/1440833098',
-        primaryGenreName: 'Jazz'
+        releaseDate: '1959-08-17T07:00:00Z', primaryGenreName: 'Jazz'
       }] })
     })
     const response = await call('/api/search?q=' + encodeURIComponent('kind of blue') + '&kind=album')
@@ -105,7 +105,7 @@ describe('Apple catalog search', () => {
       kind: 'album', title: 'Kind of Blue', artist: 'Miles Davis', album: 'Kind of Blue',
       artwork_url: 'https://is1-ssl.mzstatic.com/image/600x600bb.jpg',
       music_url: 'https://music.apple.com/us/album/kind-of-blue/1440833098',
-      catalog_id: '1440833098', notes: '', genre: 'Jazz'
+      catalog_id: '1440833098', notes: '', genre: 'Jazz', year: 1959
     }] })
     expect(outboundLog).toHaveLength(1)
   })
@@ -121,7 +121,7 @@ describe('Apple catalog search', () => {
         wrapperType: 'collection', collectionId: 1440833098, collectionName: 'Kind of Blue', artistName: 'Miles Davis',
         artworkUrl100: 'https://is1-ssl.mzstatic.com/image/100x100bb.jpg',
         collectionViewUrl: 'https://music.apple.com/us/album/kind-of-blue/1440833098',
-        primaryGenreName: 'Jazz'
+        releaseDate: '1959-08-17T07:00:00Z', primaryGenreName: 'Jazz'
       }] })
     })
     const response = await call('/api/search?q=' + encodeURIComponent(link))
@@ -129,7 +129,7 @@ describe('Apple catalog search', () => {
     expect(await response.json()).toEqual({ results: [{
       kind: 'album', title: 'Kind of Blue', artist: 'Miles Davis', album: 'Kind of Blue',
       artwork_url: 'https://is1-ssl.mzstatic.com/image/600x600bb.jpg',
-      music_url: link, catalog_id: '1440833098', notes: '', genre: 'Jazz'
+      music_url: link, catalog_id: '1440833098', notes: '', genre: 'Jazz', year: 1959
     }] })
   })
 
@@ -231,7 +231,7 @@ describe('Apple catalog search', () => {
             message: {
               content: JSON.stringify({ results: [{
                 title: 'Jaco Original Soundtrack', artist: 'Jaco Pastorius', album: 'Jaco Original Soundtrack',
-                kind: 'album', source_url: link,
+                kind: 'album', year: 1976, source_url: link,
                 artwork_url: 'https://is1-ssl.mzstatic.com/image/jaco.jpg', artwork_source_url: null
               }] }),
               annotations: [{
@@ -253,7 +253,7 @@ describe('Apple catalog search', () => {
     expect(await response.json()).toEqual({ results: [{
       kind: 'album', title: 'Jaco Original Soundtrack', artist: 'Jaco Pastorius', album: 'Jaco Original Soundtrack',
       artwork_url: 'https://is1-ssl.mzstatic.com/image/jaco.jpg',
-      music_url: link, catalog_id: '1234567890', notes: '', genre: ''
+      music_url: link, catalog_id: '1234567890', notes: '', genre: '', year: 1976
     }] })
     expect(outboundLog.map(line => new URL(line.split(' ')[1]).hostname)).toEqual(['itunes.apple.com', 'openrouter.ai'])
     expect(openRouterBodies).toHaveLength(1)
